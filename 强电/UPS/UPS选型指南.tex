@@ -1,0 +1,148 @@
+\documentclass[12pt,a4paper]{ctexbook}
+%================ 导言区（packages） ================
+\usepackage[margin=2.5cm]{geometry}   % 页边距
+\usepackage{booktabs}                 % 三线表
+\usepackage{multirow}                 % 表格跨行
+\usepackage{array}                    % 表格列类型
+\usepackage{tabularx}                 % 自适应宽度表格
+\usepackage{enumitem}                 % 列表样式
+\usepackage{amsmath}                  % 数学公式
+\usepackage{xcolor}                   % 颜色
+\usepackage{hyperref}                 % 超链接（建议最后加载）
+\hypersetup{colorlinks=true,linkcolor=black,urlcolor=blue}
+
+% 列表默认样式
+\setlist[enumerate]{leftmargin=2.2em,itemsep=2pt,topsep=4pt}
+\setlist[itemize]{leftmargin=2.2em,itemsep=2pt,topsep=4pt}
+
+\begin{document}
+
+\chapter{UPS 选型指南}
+
+\section{选型总览}
+
+UPS（Uninterruptible Power Supply，不间断电源）在市电异常或中断时继续为负载提供合格交流电，同时消除电压骤升骤降、尖峰脉冲、高频噪声与频率波动。选型的实质，是在“负载需求—供电质量—后备时间—预算”之间取得平衡，可归纳为五步：\textbf{盘点负载}、\textbf{算准容量}、\textbf{选择拓扑}、\textbf{确定后备时间}、\textbf{校核细节}。
+
+\section{盘点负载：先弄清要保护什么}
+
+列出所有需要接入 UPS 的设备，以\textbf{实测功耗（W）}为准。作为粗略参考，普通台式机约 $200\sim400\,\mathrm{W}$，服务器约 $300\sim600\,\mathrm{W}$，其他设备以说明书为准。冰箱、空调、水泵这类含电机的设备，启动瞬间电流可达运行时的 $3\sim7$ 倍，必须计入浪涌余量。
+
+同时区分“必须保护”与“可以断电”的设备：把打印机、大功率加热器接上 UPS 只会白白消耗电池能量。负载清单确定的过程，本身就是在为后续容量与续航计算划定边界。
+
+\section{算准容量：VA 与 W 不能混为一谈}
+
+UPS 铭牌通常标注\textbf{视在功率（VA）}，设备消耗的却是\textbf{有功功率（W）}，二者关系为
+\begin{equation}
+  W = VA \times PF ,
+  \label{eq:ups_w_va}
+\end{equation}
+其中 $PF$ 为功率因数。入门后备式 UPS 的 $PF$ 约 $0.6\sim0.7$，较好的在线互动式约 $0.9$，高端在线式可达 $0.9\sim1.0$。因此一台标称“1000\,VA/600\,W”的 UPS 实际只能带 $600\,\mathrm{W}$ 负载，\textbf{选型必须以 W 为依据}。
+
+令总负载为 $P_{\text{load}}$、目标负载率为 $\eta$（取 $0.6\sim0.8$），所需最小视在容量为
+\begin{equation}
+  S_{\min} = \frac{P_{\text{load}}}{PF \times \eta} .
+  \label{eq:ups_capacity}
+\end{equation}
+
+\begin{example}
+  总负载 $600\,\mathrm{W}$，功率因数 $PF=0.7$，目标负载率 $\eta=0.7$，由式~\ref{eq:ups_capacity} 得
+  \[
+    S_{\min} = \frac{600}{0.7\times0.7} \approx 1224\,\mathrm{VA},
+  \]
+  应向上选取 1500\,VA 规格（对应约 1050\,W）。
+\end{example}
+
+负载率不宜长期超过 $80\%$：留出余量既能应对启动浪涌与后续扩容，也让 UPS 工作在效率较高的区间。
+
+\section{选择拓扑：三种结构决定供电质量}
+
+\begin{table}[htbp]
+  \centering
+  \caption{三种 UPS 拓扑对比}
+  \label{tab:ups_topology}
+  \small
+  \begin{tabularx}{\linewidth}{@{}lXXXXXX@{}}
+    \toprule
+    拓扑 & 工作方式 & 切换时间 & 输出波形 & 典型效率 & 适用场景 \\
+    \midrule
+    后备式 &
+    市电正常时旁路直供，断电后切电池逆变 &
+    $4\sim10\,\mathrm{ms}$ &
+    方波或模拟正弦波 &
+    $95\%$ 以上 &
+    家用 PC、路由器、普通办公 \\
+    \addlinespace
+    在线互动式 &
+    经 AVR 稳压后输出，断电时切电池 &
+    $2\sim6\,\mathrm{ms}$（常见 $2\sim4$） &
+    多为纯正弦波 &
+    $95\%\sim98\%$ &
+    NAS、中小服务器、网络柜、安防 \\
+    \addlinespace
+    双变换在线式 &
+    整流—逆变持续供电，与市电完全隔离 &
+    $0\,\mathrm{ms}$ &
+    纯净正弦波 &
+    $85\%\sim94\%$ &
+    数据中心、关键服务器、精密仪器 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+如附录~\ref{tab:ups_topology} 所示，\textbf{后备式}成本低、效率高，但无稳压能力、切换有间隙；\textbf{在线互动式}带自动电压调节（AVR），性价比高，是家用与小型机房的务实之选；\textbf{双变换在线式}零切换、供电质量最高，代价是价格高、两级变换带来额外损耗。需要注意：在线互动式不等于在线式，断电瞬间仍有切换过程，对供电连续性有硬性要求的设备不能依赖它。
+
+进一步还可区分\textbf{工频机与高频机}。工频机带输出变压器，抗冲击与过载能力强，但体积大、效率约 $90\%\sim93\%$；高频机无输出变压器，效率约 $94\%\sim96\%$、体积小，是当前机房主流。模块化 UPS 支持 N+X 冗余与在线扩容，适合分期建设的机房。
+
+\section{确定后备时间：够用就好}
+
+后备时间首先要明确目的：\textbf{安全关机}只需 $5\sim15$ 分钟，配合自动关机脚本；\textbf{等待发电机启动或维持运行}则需 30 分钟以上，通常靠外接电池包。粗略估算为
+\begin{equation}
+  t \approx \frac{V_{\text{bat}} \times C_{\text{Ah}} \times \eta_{\text{inv}} \times DoD}{P_{\text{load}}} ,
+  \label{eq:ups_runtime}
+\end{equation}
+其中 $V_{\text{bat}}$ 为电池电压，$C_{\text{Ah}}$ 为电池容量，$\eta_{\text{inv}}$ 为逆变效率（约 $0.85$），$DoD$ 为可用放电深度（铅酸约 $0.5$，磷酸铁锂约 $0.8$）。
+
+\begin{example}
+  单节 $12\,\mathrm{V}$、$7\,\mathrm{Ah}$ 铅酸电池带 $300\,\mathrm{W}$ 负载，由式~\ref{eq:ups_runtime} 得
+  \[
+    t \approx \frac{12\times7\times0.85\times0.5}{300}\,\mathrm{h} \approx 0.12\,\mathrm{h} \approx 7\,\mathrm{min}.
+  \]
+\end{example}
+
+必须注意：铅酸电池在大电流放电时存在 \textbf{Peukert 效应}，实际可用容量明显低于标称值；同一块电池放电电流越大，可用容量越小，凭经验线性外推往往高估一倍。精确计算应查厂家放电曲线，或直接使用厂商给出的“负载率—后备时间”对照表。
+
+电池类型方面，阀控式铅酸（VRLA）便宜、技术成熟，寿命约 $3\sim5$ 年且不宜深度放电；磷酸铁锂循环寿命长、可深度放电，但价格较高。电池往往是 UPS 全生命周期中占比最大的后续投入，选购时需同时考虑更换成本与可购性。
+
+\section{校核细节：容易被忽略的要点}
+
+\begin{enumerate}
+  \item \textbf{输出波形}：带主动 PFC 的开关电源、电机类负载、音响与医疗设备宜选纯正弦波；修正波或方波可能导致噪声、发热甚至损坏。
+  \item \textbf{通讯接口}：USB、RS232、SNMP 接口配合厂商软件（如 APC PowerChute、Eaton Intelligent Power Protector）才能实现断电自动安全关机，NAS 与服务器尤其需要。
+  \item \textbf{扩展性}：是否支持外接电池包，电池能否由用户自行更换。
+  \item \textbf{输入电压范围}：宽输入范围（如 $\pm20\%\sim\pm30\%$）可减少电池切换次数，延长电池寿命。
+  \item \textbf{ECO 模式}：由旁路直接供电，效率可达 $97\%$ 以上，但要求静态旁路采用高可靠晶闸管，且只宜用于电网质量较好的场合。
+\end{enumerate}
+
+\section{典型场景建议}
+
+\begin{itemize}
+  \item \textbf{家用 PC / 路由器}：后备式 $500\sim1000\,\mathrm{VA}$，主要防突然断电损坏数据。
+  \item \textbf{家用 NAS / 小服务器}：在线互动式 $1000\sim1500\,\mathrm{VA}$，纯正弦波，带 USB 关机信号。
+  \item \textbf{机房 / 关键业务}：双变换在线式，按 N+1 或 2N 冗余配置（GB 50174--2017 对 A 级数据中心有相应要求），配监控与外接电池。
+  \item \textbf{高性能工作站（如 RTX~4090 推理机）}：显卡瞬时功耗尖峰可达额定的约 $1.5\sim2$ 倍（微秒至毫秒级），若按整机额定功率卡着选，容易触发 UPS 过载保护；建议按实测峰值再留 $30\%$ 以上余量，优先纯正弦波的在线互动式或在线式，并用功率计实测校核。
+\end{itemize}
+
+\section{常见误区}
+
+\begin{enumerate}
+  \item 把设备铭牌功率直接相加当作 UPS 容量——铭牌 W 是有功功率，UPS 标 VA 是视在功率，还要叠加启动冲击。
+  \item 只看 VA 不看 W——经销商容易混淆两者，应以实际输出功率为匹配依据。
+  \item 按“1\,kVA 配 1 小时”线性估电池——放电电流越大，可用容量越小。
+  \item 电缆按 UPS 额定电流选——输入侧应乘 $1.25\sim1.5$ 倍安全系数，长距离还要校验压降。
+\end{enumerate}
+
+\section{本章小结}
+
+先算 W 再折算 VA，容量留 $20\%\sim40\%$ 余量；家用选在线互动式加纯正弦波，续航够安全关机即可；关键负载上在线式并配自动关机。
+
+\end{document}
