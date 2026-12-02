@@ -30,7 +30,9 @@ GPU 服务器×3  普通 Linux 节点  PVE 节点 1/2/3  NVR
 
 ## 断电终态与电池保护
 
-关机流程跑完后，理想终态是**所有服务器已安全关机，随即由编排主动关闭 UPS 总输出**——网络设备、树莓派、服务器同时断电，电池立即停止放电。来电后 NMC 自动恢复输出，所有设备一起上电：节点靠 BIOS AC Recovery；VM 按各自配置分三条路径启动（HA 拉起 / `pve-guests` 拉起 / 保持停机），两条自动路径都先等 Ceph 就绪、标志清除。
+关机流程跑完后，理想终态是**所有服务器已安全关机，随即由编排主动关闭 UPS 总输出**——网络设备、树莓派、服务器同时断电，电池立即停止放电。来电后 NMC 自动恢复输出，所有设备一起上电；VM 按各自配置分三条路径启动（HA 拉起 / `pve-guests` 拉起 / 保持停机），两条自动路径都先等 Ceph 就绪、标志清除。
+
+服务器硬件的上电有个**必须澄清的前提**：BIOS 的 AC Recovery 只在服务器 AC 输入真的经历"有电→断电→有电"的物理跳变时才触发。若 UPS 输出从未断过（市电闪断、关输出失败、提交点前中止），服务器的 AC 输入一直由电池顶着，没有跳变，AC Recovery **不会**触发——此时必须靠带外管理（iDRAC/IPMI）主动开机。详见「自启双保险」一节。
 
 为什么不逐个关网络设备：绝大多数交换机没有关机命令（华为等厂商明确答复 CLI 只能 `reboot`），“关网络设备”实际就是切电源；而一旦切断交换机，树莓派就失去通往 NMC 的网络路径，既读不到 UPS 状态，也发不出来电后的恢复指令。所以让 UPS 关总输出是最干净的做法——**所有设备同进同退，没有控制回路的死结**。
 
@@ -156,14 +158,14 @@ flowchart TD
 
 | 阶段 | 已发生的状态变更 | 来电后的正确处理 |
 |---|---|---|
-| **提交点之前**（计时中 / 关 GPU / 关 Linux 节点） | 只有非 Ceph 节点被关；Ceph 未动、VM 未停、标志未设 | **中止编排**。已关节点靠 BIOS AC Recovery 自启；VM/Ceph 从未被触碰，状态天然一致，无需补偿 |
+| **提交点之前**（计时中 / 关 GPU / 关 Linux 节点） | 只有非 Ceph 节点被关；Ceph 未动、VM 未停、标志未设 | **中止编排**。已关节点靠带外管理（iDRAC/IPMI）主动开机恢复——此时 UPS 输出未断，AC Recovery 不会触发；VM/Ceph 从未被触碰，状态天然一致，无需补偿 |
 | **提交点之后**（停 VM → 设标志 → 关 PVE → …） | VM 已停、标志已设、PVE 节点陆续关机 | **不中止，坚持关到底**。让流程走到终点（UPS 总输出关闭或主机收尾），来电后所有节点重新上电，开机链路 `wait-ceph-ready` 清标志、HA/`onboot` 各自恢复 VM，靠**全关全开**回到一致状态 |
 
 为什么提交点后不能"就地刹车"：
 
 - **停 VM 停到一半中止**——第③类之外，非 HA + `onboot=1` 的 VM 不会被拉起（节点没重启，`pve-guests.service` 不会再跑一遍），它们会莫名其妙停在关机状态；HA 管理的 VM 虽会被 HA 拉起，但此时 Ceph 尚未经 `wait-ceph-ready` 处理，可能撞上未清的 `pause`。
 - **设完标志后中止**——`pause` 冻结所有客户端 IO，`noout`/`nodown` 阻止 OSD 上线。这套标志只在**节点开机时**由 `wait-ceph-ready` 清除。节点不重启就永远不清，Ceph 卡在维护模式，**只能人工介入**。
-- **关了部分 PVE 节点后中止**——已关节点要么保持关机（无 AC Recovery 时），要么自启；未关节点带着标志继续跑，OSD 反复上下线，集群状态最混乱。
+- **关了部分 PVE 节点后中止**——已关节点的 AC 输入若由 UPS 持续供电（无物理跳变），AC Recovery 不会触发，就一直停在关机态；未关节点带着标志继续跑，OSD 反复上下线，集群状态最混乱。
 
 > **一句话原则**：**要么在提交点之前干净地停，要么一路走到终点靠全关全开恢复；绝不停在中间。** 当前脚本在每一步都做 `power_restored()` 复查并中止，这是**提交点之前**的正确行为；提交点之后应改为"记录来电事件但继续关机"。脚本改动待 VM 分层清单补齐后一并落地（见下）。
 
@@ -188,8 +190,11 @@ flowchart TD
     A["市电恢复"] --> B["UPS 转回在线<br/>NMC 全程在线未掉电"]
     B --> C["NMC 自动开输出<br/>startupAfterDelay=0 + autoRestart=1"]
     C --> D["网络设备先起<br/>交换机/路由器/AC/AP/防火墙<br/>管理通路恢复"]
-    D --> E["服务器硬件上电<br/>GPU/普通节点 BIOS AC Recovery<br/>PVE 有 MON 节点优先"]
-    E --> F["Ceph 服务就绪<br/>MON quorum 成立，OSD/mgr 起来<br/>wait-ceph-ready 硬等 ceph -s"]
+    D --> E0{"UPS 输出曾断开?"}
+    E0 -- "是，有 AC 跳变" --> E1["BIOS AC Recovery 自启<br/>PVE 有 MON 节点优先"]
+    E0 -- "否，输出未断" --> E2["主控检测 ups.status 回 OL<br/>iDRAC/IPMI 发 chassis power on<br/>逐个确认开机"]
+    E1 --> F["Ceph 服务就绪<br/>MON quorum 成立，OSD/mgr 起来<br/>wait-ceph-ready 硬等 ceph -s"]
+    E2 --> F
     F --> G{"600 秒内 Ceph 就绪?"}
     G -- 否 --> G1["阻止 HA / pve-guests 启动<br/>宁可 VM 不启，不能撞 pause"]
     G -- 是 --> H["反序清 6 个标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout<br/>pause 最先清，解除客户端 IO 冻结"]
@@ -212,7 +217,7 @@ flowchart TD
 3. **HA 拉起由延迟拦截**——HA manager 只看 corosync quorum 和节点在线状态，**完全不感知 Ceph 健康度**；`shutdown_policy=freeze` 只管"关机时不迁移"，不管来电后的启动时机。必须用 `ExecStartPre` 延迟 `pve-ha-lrm.service`，等 Ceph 就绪、标志清完才让 HA 开始拉起 guest。
 4. **iSCSI 只做软等待，不拦截启动**——与 Ceph 不同：VM 连不上 iSCSI LUN 仍能启动，`iscsid` 会在 NAS 上线后自动重连会话；只有 Ceph 的 `pause` 才会真正冻结已启动 VM 的 IO。所以 `wait-ceph-ready` 对 Ceph 是硬拦截（超时阻止启动），对 iSCSI 只是尽力等待（默认 120 秒，让 NAS 优先就绪），**超时只记警告、照样放行 VM**。两者分开预算。
 
-开机流程全程无需人工介入。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力；若延时窗口内来电导致输出短暂重启，各节点同样会随输出恢复而上电。
+开机流程全程无需人工介入。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力。**但服务器不同**——若 UPS 输出未断，服务器 AC 输入无跳变，AC Recovery 不会触发，必须靠带外开机（见下节）。树莓派始终在线正是这套兜底的前提。
 
 部署前先探测 NMC-G2 是否开放了写对象（只读 community 无权写）：
 
@@ -223,7 +228,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 第一条设 `upsShutdownType=output` 是安全的（仅定义后续动作类型，不触发关机）。若报 `noSuchObject` 或权限错误，说明未实现 RFC1628 控制组，把脚本的 `UPS_OUTPUT_OFF` 改为 `0`，退回用 NMC Web 的「关机排程」设“UPS 关闭 + 来电恢复输出”。RW community 仅限内网使用，不要用 `public` / `private` 这类默认值。
 
-**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器硬件上电（服务器靠 BIOS AC Recovery，PVE 节点有 MON 的先起）→ Ceph 服务就绪 → 各节点 `wait-ceph-ready` 反序清 6 标志 → **尽力等 iSCSI 就绪（软等待，超时放行）** → **按各 VM 配置走三条启动路径**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
+**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派上电；服务器硬件上电分两种——**UPS 输出曾断开**则靠 BIOS AC Recovery 自启，**输出未断**则由始终在线的树莓派经 iDRAC/IPMI 发 `power on`（PVE 节点有 MON 的先起）→ Ceph 服务就绪 → 各节点 `wait-ceph-ready` 反序清 6 标志 → **尽力等 iSCSI 就绪（软等待，超时放行）** → **按各 VM 配置走三条启动路径**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
 
 ### 三类 VM 的启动路径（核心原则：脚本不直接启停任何 VM）
 
@@ -252,7 +257,62 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | **角色** | 跑什么服务？有无状态（数据库、VM、Ceph）？ |
 | **关机动作** | 需要优雅关机、直接断电、还是保持运行？ |
 | **编排位置** | 第几步关？与其他系统有无依赖顺序？ |
-| **来电自启** | BIOS AC Recovery？还是手动？ |
+| **来电自启** | AC Recovery / 带外管理（iDRAC、IPMI、iLO）/ 手动？ |
+
+### 自启双保险：AC Recovery 与带外管理
+
+#### 为什么 AC Recovery 不能单独依赖
+
+BIOS 的 AC Recovery（各厂商叫法不同：`Restore on AC Power Loss`、`After Power Failure`、`AC BACK`）触发条件是服务器 **AC 输入引脚真的经历"有电 → 断电 → 有电"的物理跳变**——华为官方明确要求"电源断开、主机内置电完全释放、再接通电源"才生效，断电太短、电容未放完都可能不触发。
+
+关键在于：**它认的是服务器电源口的物理电平，不是"市电故障"这个逻辑事件。** UPS 正好在中间把这两者隔开了：
+
+- 市电断了，但 UPS 输出 220V 一直在线 → 服务器 AC 输入从未掉电 → **无跳变 → AC Recovery 不触发**；
+- 权威资料直接点名此场景：*"UPS output stays on. The PC does not see AC loss, so it does not switch off and later restart."*
+
+所以"关机后靠 BIOS AC Recovery 自启"只在**UPS 输出真的断过再恢复**时成立。以下情况输出不会断，AC Recovery 全部失效：
+
+1. 市电闪断时间短，编排未走到 SNMP 关输出就来电；
+2. 提交点前检测到来电中止编排，此时已关了几台节点；
+3. SNMP 关输出失败 / NMC 不支持 RFC1628 控制组（`UPS_OUTPUT_OFF=0`）；
+4. 电量未到 30% 就来电，NMC 低电量策略未触发。
+
+这些情况下已关的服务器会**一直停在关机态**，必须人工开机——除非有带外管理。
+
+#### 带外管理（iDRAC / IPMI / iLO）
+
+BMC（基带管理控制器）有独立处理器、内存、网口，由 **+5V Standby 待机电源**供电：只要服务器还接着电（UPS 输出在），即使主机处于 S5 关机、甚至没完成 POST，BMC 依然在线可访问，能远程开关机。Dell 官方确认服务器关机时 iDRAC 仍可访问（系统健康灯蓝色常亮即表示在线）。iDRAC 是 Dell 的实现，HPE 叫 iLO， Supermicro 等用标准 IPMI，Redfish 是跨平台 REST API。
+
+常用命令（在主控树莓派上执行）：
+
+```bash
+# 标准 IPMI（iDRAC/iLO/BMC 均支持 IPMI 2.0）
+ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status   # 查状态
+ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power on        # 开机
+ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power soft      # 优雅关机（走 ACPI）
+
+# Redfish（跨平台 REST，iDRAC 9 / iLO 6 均支持）
+curl -k -u <user>:<pass> -X POST \
+  https://<BMC_IP>/redfish/v1/Systems/System.Embedded.1/Actions/ComputerSystem.Reset \
+  -H 'Content-Type: application/json' -d '{"ResetType":"On"}'
+```
+
+> ⚠️ 关机用 `power soft`（ACPI 优雅关机）而非 `power off`（硬断电）——后者等同拔电，会伤数据。iDRAC/iLO 的专有 CLI（`racadm` / `racadm serveraction`）也可用，但 IPMI 命令跨平台通用，优先用它。
+
+#### 双保险策略
+
+| 层级 | 触发条件 | 开机途径 | 谁来做 |
+|---|---|---|---|
+| **主路径** | UPS 输出**真的断过再恢复**（正常流程末尾 SNMP 关输出成功） | BIOS AC Recovery 硬件自启 | 服务器自身固件，无需网络 |
+| **兜底路径** | UPS 输出**未断**（闪断 / 关输出失败 / 提交点前中止） | 主控检测 `ups.status` 从 OB 回 OL → 遍历带外清单逐台 `chassis power on`，`chassis power status` 确认已起 | 常驻在线的树莓派主控 |
+
+两者可以叠加，不冲突：AC Recovery 已把机器开起来时，`chassis power on` 对已开机节点是空操作（幂等）。所以**兜底脚本无条件对所有带外节点发一次开机命令即可**，不必先判断谁没起来——简单且健壮。
+
+**硬性前提（不是偏好）**：主控必须**常驻在线**。若主控是 x86 且自己也 `poweroff` 了、UPS 输出又没断，它自己也起不来，就没人能发带外开机命令，整套自动化断在最后一步。所以采用带外兜底时，**主机选型锁定树莓派**（`HOST_SHUTDOWN=0`）。
+
+**另一个前提**：带外管理网口要能访问。网络设备的供电随 UPS 总输出走——若输出断过，交换机重启期间 BMC 网口暂时不可达，但此时 AC Recovery 主路径已生效、不依赖 BMC；若输出未断，交换机一直在线，BMC 随时可达。两条路径正好互补。
+
+**不联网服务器**：你提到有一台服务器不联网但可通过 iDRAC 控制——它无法走 SSH 编排链路，关机和开机都走带外：关机用 `chassis power soft`（或 Redfish `GracefulShutdown`），开机用 `chassis power on`。已列入待办，待补 iDRAC IP / 凭据 / 机器角色后确定它在编排中的插入位置。
 
 **前提**：理想终点成立的条件是电池撑到所有节点关完。若某些系统耗电大、关得慢，电池提前见底，终点会退化为"所有设备同时断电"——这属于供电容量规划问题，不是软件能解决的。
 
@@ -269,11 +329,12 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | **无线控制器 AC** | 已接 UPS | 型号、数量 | 同上 |
 | **无线 AP** | 已接 UPS（经 PoE 交换机） | 型号、数量 | 同上 |
 | **其他网络安全设备**（防火墙等） | 已接 UPS | 型号、数量 | 同上 |
+| **不联网服务器（iDRAC 可达）** | 物理机；无业务网、SSH 编排够不到；可通过 iDRAC 控制 | 机器角色与是否存状态、iDRAC IP/凭据、管理网口是否与主控互通、关机是否需优雅（`power soft`） | **关开机都走带外**：不进 SSH 主机列表；关机由主控发 `chassis power soft`（优雅），开机由主控发 `chassis power on`（AC Recovery 盲区的兜底路径也靠它）。在编排中的位置取决于它的角色——若无状态可与 GPU 同批并发关，若有状态需在对应阶段前关。详见「自启双保险」 |
 | **第二类 VM**（非 HA + onboot=1） | 由 `pve-guests.service` 在 Ceph 就绪后拉起；`startall-onboot-delay` 当前 180 秒 | **数量（会变）** | 数量的变化只影响串行启动耗时与延迟取值（最大 300 秒），不影响 Ceph 等待逻辑；确认后调整 `startall-onboot-delay` |
 | **VM 关机分层** | 已知原则：**先关程序 VM，后关数据库 VM**（避免数据库先下线导致应用报错、数据不一致）；顺序是跨节点全局的 | **程序 VM 清单、数据库 VM 清单、跨节点依赖关系** | 待补清单后在步骤③实现分层关停：先并发停所有程序 VM，确认全停再并发停数据库 VM；各 PVE 节点间仍并发。当前 `ups-stop-guests` 是"每节点停全部 VM"，未分层。详见「并行化」一节 |
 | **QNAP NAS** | 部分 VM 的存储后端；**已确认走 iSCSI**（非 NFS）；开机侧 iSCSI 等待已落地 | 型号、QTS 版本、是否接 C10KS、SSH/免密（含 console menu 是否关闭）、AC 恢复自启 | **必须优雅关机**：停完 VM/CT 后由编排 SSH 执行 `/sbin/poweroff`，排在「设 Ceph 标志」之前。不推荐 QNAP 原生 SNMP UPS 联动（独立计时难与编排对齐）。开机侧 `wait-ceph-ready` 已加 iSCSI 三层软等待（3260 端口 → `iscsiadm session` → `pvesm status`），让 NAS 优先就绪；**超时只警告、不阻止 VM**（iscsid 会自动重连 LUN）；部署时填 `ISCSI_NAS_IP` / `ISCSI_STORAGE` 并设 `node.startup=automatic` |
 
-**共同结论**：所有网络设备不进入 SSH 编排的逐节点关机列表；由编排末尾的 SNMP 关总输出统一断电，来电后 NMC 自动恢复输出，设备自启。需要单独插入编排步骤的设备有两类：**GPU 服务器**（第一批关，省电）与 **NVR**（服务器全关后、关总输出前，优雅关机）。VM 启动分三条路径（HA / onboot=1 / onboot=0），脚本不直接启停任何 VM。
+**共同结论**：所有网络设备不进入 SSH 编排的逐节点关机列表；由编排末尾的 SNMP 关总输出统一断电，来电后 NMC 自动恢复输出，设备自启。**不联网服务器**也不进 SSH 列表，改走 iDRAC 带外通道。需要单独插入编排步骤的设备有两类：**GPU 服务器**（第一批关，省电）与 **NVR**（服务器全关后、关总输出前，优雅关机）。VM 启动分三条路径（HA / onboot=1 / onboot=0），脚本不直接启停任何 VM。所有服务器的上电采取**双保险**：AC Recovery 为主（UPS 输出断过时），带外开机为兜底（输出未断时，由常驻树莓派执行）。
 
 ## 主机选型：x86 物理机 vs 树莓派
 
@@ -281,14 +342,14 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 | | x86 物理机 | 树莓派 |
 |---|---|---|
-| 来电自启 | BIOS 设 AC Recovery = Power On 即可 | 无 BIOS，执行 `poweroff` 后即使 5V 仍在也不会自启 |
+| 来电自启 | BIOS 设 AC Recovery = Power On，**但仅在 AC 真断过再恢复时生效**；输出未断时照样不自启 | 无 BIOS，执行 `poweroff` 后即使 5V 仍在也不会自启；**正因不关机，才能做带外开机的常驻主控** |
 | 功耗 | 30～100 W | 5～15 W（同样电池容量下续航长得多） |
 | 主机是否关机 | 关（最后一步） | **不关**，一直运行 |
 | 适用 | 有机房现成机器 | 推荐，省电、体积小 |
 
 **树莓派配置方法**：把 `ups-orchestrated-shutdown` 和 `ups-emergency-shutdown` 顶部的 `HOST_SHUTDOWN` 改为 `0`，编排/紧急脚本执行完所有节点关机后，主机不再自行 `poweroff`，而是保持运行等待来电。
 
-为什么这样更可靠：树莓派不执行 `poweroff`，避开了“关机后不自启”的坑；编排末尾由 NMC 关掉 UPS 输出，5V 真正断电，来电恢复供电相当于重新插电，树莓派自动启动。功耗极低，全程在线到最后一刻也没有实际负担。
+为什么这样更可靠：树莓派不执行 `poweroff`，避开了“关机后不自启”的坑；编排末尾由 NMC 关掉 UPS 输出，5V 真正断电，来电恢复供电相当于重新插电，树莓派自动启动。功耗极低，全程在线到最后一刻也没有实际负担。**更关键的是**：如果 UPS 输出没断、服务器 AC Recovery 失效，只有这台常驻在线的树莓派能检测到来电并主动发带外开机命令——若主控也是关机的 x86，就没人来做这件事了。所以**带外兜底方案下，树莓派主控是硬性前提，不是偏好**。
 
 注意三层关系（见「断电终态与电池保护」）：正常情况下编排在关完服务器后主动关 UPS 输出，电池保留大部分电量；若编排失败，NMC 低电量策略（30%）兜底；只有这两层都失效才会真正耗尽——那属于供电系统容量规划问题，不是软件能解决的。
 
@@ -334,7 +395,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 ⑩ 主机自己最后关机（x86）／不执行 poweroff（树莓派）
 ```
 
-提交点**之前**每步复查 `ups.status`，发现 OL 立即中止并靠 AC Recovery 回滚；提交点**之后**不再中止，靠"全关全开"恢复一致性——详见上文「中途来电怎么办」。SNMP 写入失败只记警告、不回滚已完成的关机，由 NMC 30% 低电量策略兜底关输出。
+提交点**之前**每步复查 `ups.status`，发现 OL 立即中止并靠带外开机回滚已关节点；提交点**之后**不再中止，靠"全关全开"恢复一致性——详见上文「中途来电怎么办」。SNMP 写入失败只记警告、不回滚已完成的关机，由 NMC 30% 低电量策略兜底关输出。
 
 **脚本实现状态（与流程图对照）**：当前 `primary/ups-orchestrated-shutdown` 已实现 8 步，对应上图的 ①②③⑤⑥⑦（GPU、Linux、VM/CT、验证、设标志、关 PVE）+ 预约关输出 + 主机收尾。**④ NAS 关机与 ⑧ NVR 关机尚未写进脚本**——两者依赖待确认信息（NAS 的 SSH/免密与供电、NVR 的品牌型号与固件接口），已在设备清单列为待办，信息补齐后插入脚本的对应位置。当前若直接部署，NAS 与 NVR 不受编排控制：NAS 的 LUN 在 VM 停后自然闲置、随总输出断电（数据已落盘的低风险场景），但 NVR 被硬断电有损坏录像盘文件系统的风险，**在 NVR 脚本落地前建议不要依赖全自动流程**。
 
@@ -351,7 +412,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 3 节点 Ceph 关掉第 1 台后剩 2 个 mon（quorum 成立），关掉第 2 台后只剩 1 个（quorum 丢失）。设标志和验证操作都必须在至少 2 个 mon 在线时完成——因为步骤 ③⑤ 都在步骤 ⑥ 逐节点关机之前，天然满足。
 
-编排中途若市电恢复，每个节点关机前都会复查 `ups.status`，发现 OL 立即中止后续关机（已关节点靠 AC Recovery 自启）。
+编排中途若市电恢复，提交点之前每步复查 `ups.status` 发现 OL 会中止（已关节点靠带外开机恢复，AC Recovery 在 UPS 输出未断时不生效）；提交点之后不再中止，坚持关到底。详见「中途来电怎么办」与「自启双保险」。
 
 **权威依据**：Proxmox `pveceph.adoc` 的 `pveceph_shutdown` 章节（2024 年合入），Red Hat Ceph Storage 管理指南「关闭并重启集群」，二者流程一致。
 
@@ -478,6 +539,8 @@ chmod +x /usr/local/bin/ups-shutdown
 
 正式流程无须手动干预——部署步骤 4 的两个 drop-in 会在开机时自动调用 `wait-ceph-ready`，等 Ceph 就绪并清完标志后，HA 与 `pve-guests` 才各自拉起属于他们的 VM。第③类（`onboot: 0`）无人触碰，保持停机。
 
+**带外开机兜底〔脚本待落地〕**：若 UPS 输出未断、服务器没因 AC Recovery 自启，需由常驻树莓派在检测到 `ups.status` 从 OB 回 OL 时，对带外清单逐台执行 `chassis power on`（幂等，已开机的节点是空操作），再用 `chassis power status` 确认；随后各节点自身的 `wait-ceph-ready` 正常接管。NUT 的 `NOTIFYFLAG ONLINE SYSLOG+EXEC` 已配置，可把带外开机脚本挂到 ONLINE 通知上。不联网服务器同样在此步被开机。脚本待 I/O 清单与凭据补齐后编写（见「自启双保险」与待办清单）。
+
 `post-boot-unset-flags` 保留为**手动补跑入口**（例如 drop-in 未生效时临时清标志）：
 
 ```bash
@@ -505,7 +568,8 @@ chmod +x /usr/local/bin/ups-shutdown
 | `ISCSI_WAIT=120` | `pve/wait-ceph-ready` | **iSCSI 软等待**上限；超时只记警告、不阻止 VM 启动（iscsid 会自动重连 LUN） |
 | `ISCSI_NAS_IP` / `ISCSI_STORAGE` | `pve/wait-ceph-ready` | iSCSI 探测参数：NAS IP 与 pvesm 存储 ID。**留空即跳过 iSCSI 等待**；模型与供电待确认后填 |
 | `startall-onboot-delay=180` | 各 PVE 节点 System → Options | 第②类 VM（非 HA + onboot=1）串行启动延迟，最大 300 秒；**数量待补，会变** |
-| `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机不执行 poweroff |
+| `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机不执行 poweroff。带外兜底方案下必须是 0 |
+| `BMC_NODES` / `BMC_IP` / `BMC_USER` / `BMC_PASS`〔待落地〕 | 带外开机脚本（主控树莓派） | 需要带外兜底的节点及其 BMC/iDRAC 地址凭据；不联网服务器也在其中。待补清单后编写 |
 | `UPS_OUTPUT_OFF=1` | 两个关机脚本顶部 | 1=关完服务器后主动关 UPS 总输出（含网络设备）；0=留给 NMC 低电量策略 |
 | `NMC_IP` / `SNMP_RW_COMMUNITY` | 两个关机脚本顶部 | NMC 管理 IP 与读写 community；只读 community 无法关输出 |
 | `UPS_OUTPUT_DELAY=10/30` | 编排/紧急脚本顶部 | 关输出延时。树莓派 10 秒；**x86 主机改 180**（大于 poweroff 耗时）；紧急路径 30 秒 |
@@ -520,9 +584,10 @@ chmod +x /usr/local/bin/ups-shutdown
 4. 确认 PVE `ha.shutdown_policy=freeze` 已生效。
 5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：顺序是否为 GPU → 普通节点 → 停 VM/CT → `ceph -s` → 设 6 标志 → 逐节点关 PVE（先无 MON）。
 6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，6 个标志（含 pause）已清除；若 pause 未清，VM 启动会卡住。
-7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM 按三类配置核对：①HA guest 交给 HA（忽略 onboot）；②非 HA 要自启设 `onboot: 1`；③非 HA 不启设 `onboot: 0`，脚本绝不误启。
+7. 有带外管理的节点（含不联网那台）配置 IPMI/iDRAC 凭据并实测 `chassis power on/off` 可用（见「自启双保险」）；x86 主机与其余节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）。PVE VM 按三类配置核对：①HA guest 交给 HA（忽略 onboot）；②非 HA 要自启设 `onboot: 1`；③非 HA 不启设 `onboot: 0`，脚本绝不误启。
 7a. 每个 PVE 节点确认两个 drop-in 已就位（`systemctl cat pve-ha-lrm.service | grep ExecStartPre`、`systemctl cat pve-guests.service | grep ExecStartPre` 均显示 `wait-ceph-ready`）；`startall-onboot-delay=180` 已设（第②类数量待补后可调整）。
 7b. iSCSI（QNAP 信息补齐后）：`iscsiadm -m session | grep <NAS_IP>` 能在开机后自动出现；`pvesm status <storage>` 为 active；日志出现“iSCSI 存储已就绪”。若 NAS 尚未起来，日志应为“超时…仍放行 guest 启动”，且 VM 照常启动、NAS 上线后 LUN 自动重连——这才是软等待的预期行为，不是故障。
+7c. 带外兜底：树莓派上 `ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status` 能读到关机态；`chassis power on` 后节点能起来。模拟"UPS 输出未断"场景（不关输出、手动关一台节点、恢复市电），确认主控能发带外开机把该节点拉起。
 8. NMC-G2 Web 确认「停电关机」阈值 30% 与「电池恢复后自动开机输出」已配置；`snmpset` 探测 RFC1628 控制组可写。
 9. 实测：拔市电后观察日志出现“已预约 N 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电；恢复市电确认全部自启，PVE 清标志。
 
