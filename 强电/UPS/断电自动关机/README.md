@@ -76,6 +76,52 @@ RFC1628 标准 MIB 的 `upsControl` 组提供“关输出 + 预约开机”能�
 
 **顺序不可乱**：先把“关完以后怎么开”安排好，最后一步才写 `upsShutdownAfterDelay`。顺序反了，UPS 一断电，后续 SNMP 命令就发不出去了。脚本实际分四次 `snmpset` 调用，任一步失败只记警告，不影响前面已完成的服务器关机。
 
+**代码逐行解析**
+
+OID 前缀 `.1.3.6.1.2.1.33.1.8` 的含义：`1.3.6.1` 是 ISO 标准树，`.2` = mgmt，`.1` = mib-2，`.33` = UPS-MIB（RFC1628），`.1` = upsObjects，`.8` = **upsControl**（控制组）；末尾 `.0` 是标量实例的固定写法。
+
+| 代码 | 含义 |
+|---|---|
+| `local base=".1.3.6.1.2.1.33.1.8"` | 定义 OID 公共前缀，后面拼接具体对象 |
+| `command -v snmpset ... \|\| return 1` | 检查 `snmp` 包是否安装；没装就跳过，不阻断整机关机 |
+| `snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" OID i 值` | 向 NMC 写入一个整数（`i` = INTEGER 类型）；`-v2c` 为 SNMP 版本，需读写 community |
+| `.1.0 i 1` | `upsShutdownType = output(1)`：只关输出，不关整个 UPS 系统，NMC 保持在线 |
+| `.3.0 i 0` | `upsStartupAfterDelay = 0`：预约开机；RFC1628 规定市电故障期间到期时须等来电才启动 |
+| `.5.0 i 1` | `upsAutoRestart = on(1)`：因断电或电池耗尽关机后，来电自动重启 |
+| `.2.0 i "$1"` | `upsShutdownAfterDelay = N`：`$1` 是传入的 `UPS_OUTPUT_DELAY`，到点关输出，**这一步才真正触发** |
+| `>> "$LOG" 2>&1 \|\| { log ...; return 1; }` | 写日志；任一步失败记警告并退出函数，但不阻断已完成的服务器关机 |
+| `log "已预约..."` | 记录成功，便于事后从日志核对 |
+
+`upsStartupAfterDelay=0` 与 `upsAutoRestart=1` 看似重复，实则管不同场景：前者是显式预约的一次性开机动作，后者是被动停机后的恢复策略，二者互为冗余。
+
+**完整流程图**（GitHub 可直接渲染）
+
+```mermaid
+flowchart TD
+    A["市电中断"] --> B{"300 秒后仍无电?"}
+    B -- 来电 --> Z["取消计时，不关机"]
+    B -- 断电 --> C["设 Ceph 维护标志<br/>趁 quorum 还在"]
+    C --> D["关普通 Linux 节点<br/>逐个等待下线"]
+    D --> E["逐节点关 PVE<br/>停 VM → OSD → mon/MGR → poweroff"]
+    E --> F{"编排期间来电?"}
+    F -- 是 --> Z
+    F -- 否 --> G["调用 schedule_ups_output_off"]
+    subgraph SNMP["SNMP 四次写入（顺序固定）"]
+        G1[".1.0 = 1<br/>shutdownType=output"] --> G2[".3.0 = 0<br/>startupAfterDelay"]
+        G2 --> G3[".5.0 = 1<br/>autoRestart=on"]
+        G3 --> G4[".2.0 = N<br/>触发关输出倒计时"]
+    end
+    G --> G1
+    G4 --> H["主机自关(x86) / 保持运行(树莓派)"]
+    H --> I["N 秒后 UPS 关输出<br/>电池停止放电"]
+    I --> J["等待市电恢复<br/>NMC 仍在线监测"]
+    J --> K["NMC 自动开输出<br/>预约开机 + autoRestart"]
+    K --> L["设备自启<br/>BIOS AC Recovery / VM onboot"]
+    L --> M["PVE 清 Ceph 标志<br/>post-boot-unset-flags"]
+```
+
+时序硬约束：SNMP 写入必须发生在**主机自关之前、所有服务器关机之后**。主机一 `poweroff` 就发不出 SNMP；提前关输出则会切断 SSH 链路，编排跑不完。
+
 部署前先探测 NMC-G2 是否开放了写对象（只读 community 无权写）：
 
 ```bash
