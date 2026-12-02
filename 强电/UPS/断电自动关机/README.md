@@ -204,6 +204,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | **无线 AP** | 已接 UPS（经 PoE 交换机） | 型号、数量 | 同上 |
 | **其他网络安全设备**（防火墙等） | 已接 UPS | 型号、数量 | 同上 |
 | **第二类 VM**（非 HA + onboot=1） | 由 `pve-guests.service` 在 Ceph 就绪后拉起；`startall-onboot-delay` 当前 180 秒 | **数量（会变）** | 数量的变化只影响串行启动耗时与延迟取值（最大 300 秒），不影响 Ceph 等待逻辑；确认后调整 `startall-onboot-delay` |
+| **QNAP NAS** | 部分 VM 的存储后端（iSCSI/NFS）；有两套可选关机路径 | 型号、QTS 版本、是否接 C10KS、存储协议（iSCSI/NFS）、SSH/免密、AC 恢复自启 | **必须优雅关机**：停完 VM/CT 后由编排 SSH 执行 `/sbin/poweroff`，排在「设 Ceph 标志」之前。不推荐 QNAP 原生 SNMP UPS 联动（独立计时难与编排对齐）。开机侧需给 `wait-ceph-ready` 增加 QNAP 存储可达性等待（iSCSI 3260 / NFS 2049），否则 VM 会先于存储启动、HA 失败不重试 |
 
 **共同结论**：所有网络设备不进入 SSH 编排的逐节点关机列表；由编排末尾的 SNMP 关总输出统一断电，来电后 NMC 自动恢复输出，设备自启。需要单独插入编排步骤的设备有两类：**GPU 服务器**（第一批关，省电）与 **NVR**（服务器全关后、关总输出前，优雅关机）。VM 启动分三条路径（HA / onboot=1 / onboot=0），脚本不直接启停任何 VM。
 
