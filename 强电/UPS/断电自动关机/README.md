@@ -191,14 +191,16 @@ flowchart TD
     B --> C["NMC 自动开输出<br/>startupAfterDelay=0 + autoRestart=1"]
     C --> D["网络设备先起<br/>交换机/路由器/AC/AP/防火墙<br/>管理通路恢复"]
     D --> E0{"UPS 输出曾断开?"}
-    E0 -- "是，有 AC 跳变" --> E1["BIOS AC Recovery 自启<br/>PVE 有 MON 节点优先"]
-    E0 -- "否，输出未断" --> E2["主控检测 ups.status 回 OL<br/>iDRAC/IPMI 发 chassis power on<br/>逐个确认开机"]
+    E0 -- "是，有 AC 跳变" --> E1["硬件上电：BIOS AC Recovery 自启<br/>PVE 有 MON 节点优先"]
+    E0 -- "否，输出未断" --> E2["硬件上电：主控发 chassis power on<br/>iDRAC/IPMI 逐个确认开机"]
+    D --> N0["QNAP NAS 与服务器硬件同批上电<br/>随 UPS 输出恢复即加电，QTS 自行引导<br/>不进 SSH 编排，无需等待指令"]
     E1 --> F["Ceph 服务就绪<br/>MON quorum 成立，OSD/mgr 起来<br/>wait-ceph-ready 硬等 ceph -s"]
     E2 --> F
     F --> G{"600 秒内 Ceph 就绪?"}
     G -- 否 --> G1["阻止 HA / pve-guests 启动<br/>宁可 VM 不启，不能撞 pause"]
     G -- 是 --> H["反序清 6 个标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout<br/>pause 最先清，解除客户端 IO 冻结"]
-    H --> I["iSCSI 软等待（120 秒）<br/>3260 端口 → iscsiadm session<br/>→ pvesm status active<br/>超时只警告、照样放行 VM"]
+    H --> I["iSCSI 软等待（120 秒）<br/>NAS 已随同批上电，QTS 通常已就绪<br/>3260 端口 → iscsiadm session<br/>→ pvesm status active<br/>超时只警告、照样放行 VM"]
+    N0 --> I
     I --> J{"按 VM 配置分三条路径"}
     J --> J1["① HA 管理<br/>pve-ha-lrm 挂 ExecStartPre 延迟<br/>HA 拉起，忽略 onboot/boot order"]
     J --> J2["② 非 HA + onboot=1<br/>pve-guests 挂 ExecStartPre 延迟<br/>startup order 串行，delay=180"]
@@ -206,8 +208,7 @@ flowchart TD
     J1 --> K["集群恢复 HEALTH_OK"]
     J2 --> K
     J3 --> K
-    K --> L["QNAP NAS 随供电自启<br/>iscsid 自动重连 iSCSI LUN"]
-    L --> M["全程无需人工介入<br/>树莓派随输出恢复自动上电"]
+    K --> M["全程无需人工介入<br/>树莓派随输出恢复自动上电<br/>NAS/iscsid 自动重连 iSCSI LUN"]
 ```
 
 开机顺序的三个硬约束（与关机侧严格对称）：
@@ -217,7 +218,9 @@ flowchart TD
 3. **HA 拉起由延迟拦截**——HA manager 只看 corosync quorum 和节点在线状态，**完全不感知 Ceph 健康度**；`shutdown_policy=freeze` 只管"关机时不迁移"，不管来电后的启动时机。必须用 `ExecStartPre` 延迟 `pve-ha-lrm.service`，等 Ceph 就绪、标志清完才让 HA 开始拉起 guest。
 4. **iSCSI 只做软等待，不拦截启动**——与 Ceph 不同：VM 连不上 iSCSI LUN 仍能启动，`iscsid` 会在 NAS 上线后自动重连会话；只有 Ceph 的 `pause` 才会真正冻结已启动 VM 的 IO。所以 `wait-ceph-ready` 对 Ceph 是硬拦截（超时阻止启动），对 iSCSI 只是尽力等待（默认 120 秒，让 NAS 优先就绪），**超时只记警告、照样放行 VM**。两者分开预算。
 
-开机流程全程无需人工介入。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力。**但服务器不同**——若 UPS 输出未断，服务器 AC 输入无跳变，AC Recovery 不会触发，必须靠带外开机（见下节）。树莓派始终在线正是这套兜底的前提。
+开机流程全程无需人工介入。**服务器硬件与 QNAP NAS 在同一批上电**——两者都接在 UPS 输出上，输出一恢复就同时得电：服务器靠 AC Recovery 或带外开机引导系统，NAS 加电后 QTS 自行引导（与服务器同批、无需编排指令）。这样等流程走到 iSCSI 软等待时，NAS 通常已经就绪，几乎不会白等满 120 秒。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力。**但服务器不同**——若 UPS 输出未断，服务器 AC 输入无跳变，AC Recovery 不会触发，必须靠带外开机（见下节）。树莓派始终在线正是这套兜底的前提。
+
+> ⚠️ **NAS 的同类盲区**：上述"同批上电"成立的前提是 UPS 输出真的断过——加电这个动作让 QTS 从冷启动引导。但若关机走的是 SSH `/sbin/poweroff`、而 UPS 输出**始终未断**（市电闪断后恢复、提交点前中止、SNMP 关输出失败），NAS 就停在关机态，仅靠供电恢复不会自己开机，与服务器 AC Recovery 的盲区同源。补救办法：① 关机后由常驻树莓派发 WoL 唤醒（需 QNAP 开启 Wake-on-LAN）；② 或改用 QNAP 原生 SNMP UPS 联动做关机、由它自行管理来电开机（但独立计时难与编排对齐，见待确认清单）；③ 或最坏情况人工按电源键。此点依赖 NAS 型号/QTS 的 WoL 支持，已列入待确认清单。
 
 部署前先探测 NMC-G2 是否开放了写对象（只读 community 无权写）：
 
@@ -228,7 +231,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 第一条设 `upsShutdownType=output` 是安全的（仅定义后续动作类型，不触发关机）。若报 `noSuchObject` 或权限错误，说明未实现 RFC1628 控制组，把脚本的 `UPS_OUTPUT_OFF` 改为 `0`，退回用 NMC Web 的「关机排程」设“UPS 关闭 + 来电恢复输出”。RW community 仅限内网使用，不要用 `public` / `private` 这类默认值。
 
-**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派上电；服务器硬件上电分两种——**UPS 输出曾断开**则靠 BIOS AC Recovery 自启，**输出未断**则由始终在线的树莓派经 iDRAC/IPMI 发 `power on`（PVE 节点有 MON 的先起）→ Ceph 服务就绪 → 各节点 `wait-ceph-ready` 反序清 6 标志 → **尽力等 iSCSI 就绪（软等待，超时放行）** → **按各 VM 配置走三条启动路径**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
+**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、**QNAP NAS 与服务器硬件同一批上电**（NAS 加电后 QTS 自行引导）；服务器硬件上电分两种——**UPS 输出曾断开**则靠 BIOS AC Recovery 自启，**输出未断**则由始终在线的树莓派经 iDRAC/IPMI 发 `power on`（PVE 节点有 MON 的先起）→ Ceph 服务就绪 → 各节点 `wait-ceph-ready` 反序清 6 标志 → **尽力等 iSCSI 就绪（软等待，超时放行；NAS 已同批上电，通常已就绪）** → **按各 VM 配置走三条启动路径**。全程无需人工介入，也不存在"树莓派先醒但网络不通"的窗口。
 
 ### 三类 VM 的启动路径（核心原则：脚本不直接启停任何 VM）
 
@@ -332,7 +335,7 @@ curl -k -u <user>:<pass> -X POST \
 | **不联网服务器（iDRAC 可达）** | 物理机；无业务网、SSH 编排够不到；可通过 iDRAC 控制 | 机器角色与是否存状态、iDRAC IP/凭据、管理网口是否与主控互通、关机是否需优雅（`power soft`） | **关开机都走带外**：不进 SSH 主机列表；关机由主控发 `chassis power soft`（优雅），开机由主控发 `chassis power on`（AC Recovery 盲区的兜底路径也靠它）。在编排中的位置取决于它的角色——若无状态可与 GPU 同批并发关，若有状态需在对应阶段前关。详见「自启双保险」 |
 | **第二类 VM**（非 HA + onboot=1） | 由 `pve-guests.service` 在 Ceph 就绪后拉起；`startall-onboot-delay` 当前 180 秒 | **数量（会变）** | 数量的变化只影响串行启动耗时与延迟取值（最大 300 秒），不影响 Ceph 等待逻辑；确认后调整 `startall-onboot-delay` |
 | **VM 关机分层** | 已知原则：**先关程序 VM，后关数据库 VM**（避免数据库先下线导致应用报错、数据不一致）；顺序是跨节点全局的 | **程序 VM 清单、数据库 VM 清单、跨节点依赖关系** | 待补清单后在步骤③实现分层关停：先并发停所有程序 VM，确认全停再并发停数据库 VM；各 PVE 节点间仍并发。当前 `ups-stop-guests` 是"每节点停全部 VM"，未分层。详见「并行化」一节 |
-| **QNAP NAS** | 部分 VM 的存储后端；**已确认走 iSCSI**（非 NFS）；开机侧 iSCSI 等待已落地 | 型号、QTS 版本、是否接 C10KS、SSH/免密（含 console menu 是否关闭）、AC 恢复自启 | **必须优雅关机**：停完 VM/CT 后由编排 SSH 执行 `/sbin/poweroff`，排在「设 Ceph 标志」之前。不推荐 QNAP 原生 SNMP UPS 联动（独立计时难与编排对齐）。开机侧 `wait-ceph-ready` 已加 iSCSI 三层软等待（3260 端口 → `iscsiadm session` → `pvesm status`），让 NAS 优先就绪；**超时只警告、不阻止 VM**（iscsid 会自动重连 LUN）；部署时填 `ISCSI_NAS_IP` / `ISCSI_STORAGE` 并设 `node.startup=automatic` |
+| **QNAP NAS** | 部分 VM 的存储后端；**已确认走 iSCSI**（非 NFS）；**与服务器硬件同批上电**（用户确认）；开机侧 iSCSI 等待已落地 | 型号、QTS 版本、是否接 C10KS、SSH/免密（含 console menu 是否关闭）、**是否支持 Wake-on-LAN（输出未断时的来电自启兜底）** | **必须优雅关机**：停完 VM/CT 后由编排 SSH 执行 `/sbin/poweroff`，排在「设 Ceph 标志」之前。不推荐 QNAP 原生 SNMP UPS 联动（独立计时难与编排对齐）。**开机同批上电**：输出恢复即加电、QTS 自行引导，无需编排；但若 SSH 关机后 UPS 输出未断，NAS 停在关机态不会自启（与 AC Recovery 盲区同源），兜底靠 WoL（待确认支持）或人工。开机侧 `wait-ceph-ready` 已加 iSCSI 三层软等待（3260 端口 → `iscsiadm session` → `pvesm status`），NAS 已同批上电通常秒过；**超时只警告、不阻止 VM**（iscsid 会自动重连 LUN）；部署时填 `ISCSI_NAS_IP` / `ISCSI_STORAGE` 并设 `node.startup=automatic` |
 
 **共同结论**：所有网络设备不进入 SSH 编排的逐节点关机列表；由编排末尾的 SNMP 关总输出统一断电，来电后 NMC 自动恢复输出，设备自启。**不联网服务器**也不进 SSH 列表，改走 iDRAC 带外通道。需要单独插入编排步骤的设备有两类：**GPU 服务器**（第一批关，省电）与 **NVR**（服务器全关后、关总输出前，优雅关机）。VM 启动分三条路径（HA / onboot=1 / onboot=0），脚本不直接启停任何 VM。所有服务器的上电采取**双保险**：AC Recovery 为主（UPS 输出断过时），带外开机为兜底（输出未断时，由常驻树莓派执行）。
 
