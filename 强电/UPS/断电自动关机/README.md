@@ -131,7 +131,7 @@ flowchart TD
     D --> E["服务器硬件上电<br/>GPU/普通节点 BIOS AC Recovery<br/>PVE 先开有 MON 的节点"]
     E --> F["Ceph 服务全部就绪<br/>MON/OSD/mgr 起来，验证 ceph -s"]
     F --> G["wait-ceph-ready 反序清 6 标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout"]
-    G --> G2["等待 iSCSI 存储就绪<br/>端口 3260 → iscsiadm session<br/>→ pvesm status active"]
+    G --> G2["尽力等待 iSCSI 就绪（软等待）<br/>端口 3260 → iscsiadm session<br/>→ pvesm status active<br/>超时只警告、不阻止启动"]
     G2 --> H{"按 VM 配置分三条路径"}
     H --> H1["① HA 管理<br/>pve-ha-lrm 延迟启动后<br/>由 HA 拉起<br/>onboot 设置被忽略"]
     H --> H2["② 非 HA + onboot=1<br/>pve-guests 延迟启动后<br/>按启动顺序+延迟拉起"]
@@ -146,7 +146,7 @@ flowchart TD
 1. **先开有 MON 的节点**——关机时先关无 MON、有 MON 最后；来电时反过来，MON 节点先起，才能尽快恢复 quorum。
 2. **pause 必须先清，再启动 VM**——`pause` 冻结所有客户端 IO，若 VM 在标志清除前启动，其 IO 会被直接冻结、卡死。所以顺序是「Ceph 服务全就绪 → 反序清 6 标志 → 再启 guest」，不能颠倒。
 3. **HA 拉起由延迟拦截**——HA manager 只看 corosync quorum 和节点在线状态，**完全不感知 Ceph 健康度**；`shutdown_policy=freeze` 只管"关机时不迁移"，不管来电后的启动时机。必须用 `ExecStartPre` 延迟 `pve-ha-lrm.service`，等 Ceph 就绪、标志清完才让 HA 开始拉起 guest。
-4. **iSCSI 存储必须先于 VM 就绪**——HA 拉起 VM 时同样不检查 iSCSI/NFS 存储是否可用，而 NAS 开机比 PVE 慢（要起 RAID、挂载磁盘区）。若 VM 先于 LUN 启动会失败，HA 对失败 VM 不重试、直接进 error。`wait-ceph-ready` 已加 iSCSI 三层等待（端口 → 会话 → PVE 存储状态），与 Ceph 共用同一总预算。
+4. **iSCSI 只做软等待，不拦截启动**——与 Ceph 不同：VM 连不上 iSCSI LUN 仍能启动，`iscsid` 会在 NAS 上线后自动重连会话；只有 Ceph 的 `pause` 才会真正冻结已启动 VM 的 IO。所以 `wait-ceph-ready` 对 Ceph 是硬拦截（超时阻止启动），对 iSCSI 只是尽力等待（默认 120 秒，让 NAS 优先就绪），**超时只记警告、照样放行 VM**。两者分开预算。
 
 开机流程全程无需人工介入。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力；若延时窗口内来电导致输出短暂重启，各节点同样会随输出恢复而上电。
 
@@ -159,7 +159,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 第一条设 `upsShutdownType=output` 是安全的（仅定义后续动作类型，不触发关机）。若报 `noSuchObject` 或权限错误，说明未实现 RFC1628 控制组，把脚本的 `UPS_OUTPUT_OFF` 改为 `0`，退回用 NMC Web 的「关机排程」设“UPS 关闭 + 来电恢复输出”。RW community 仅限内网使用，不要用 `public` / `private` 这类默认值。
 
-**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器硬件上电（服务器靠 BIOS AC Recovery，PVE 节点有 MON 的先起）→ Ceph 服务就绪 → 各节点 `wait-ceph-ready` 反序清 6 标志 → **等 iSCSI 存储就绪** → **按各 VM 配置走三条启动路径**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
+**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器硬件上电（服务器靠 BIOS AC Recovery，PVE 节点有 MON 的先起）→ Ceph 服务就绪 → 各节点 `wait-ceph-ready` 反序清 6 标志 → **尽力等 iSCSI 就绪（软等待，超时放行）** → **按各 VM 配置走三条启动路径**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
 
 ### 三类 VM 的启动路径（核心原则：脚本不直接启停任何 VM）
 
@@ -206,7 +206,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | **无线 AP** | 已接 UPS（经 PoE 交换机） | 型号、数量 | 同上 |
 | **其他网络安全设备**（防火墙等） | 已接 UPS | 型号、数量 | 同上 |
 | **第二类 VM**（非 HA + onboot=1） | 由 `pve-guests.service` 在 Ceph 就绪后拉起；`startall-onboot-delay` 当前 180 秒 | **数量（会变）** | 数量的变化只影响串行启动耗时与延迟取值（最大 300 秒），不影响 Ceph 等待逻辑；确认后调整 `startall-onboot-delay` |
-| **QNAP NAS** | 部分 VM 的存储后端；**已确认走 iSCSI**（非 NFS）；开机侧 iSCSI 等待已落地 | 型号、QTS 版本、是否接 C10KS、SSH/免密（含 console menu 是否关闭）、AC 恢复自启 | **必须优雅关机**：停完 VM/CT 后由编排 SSH 执行 `/sbin/poweroff`，排在「设 Ceph 标志」之前。不推荐 QNAP 原生 SNMP UPS 联动（独立计时难与编排对齐）。开机侧 `wait-ceph-ready` 已加 iSCSI 三层等待（3260 端口 → `iscsiadm session` → `pvesm status`），超时阻止 VM 启动；部署时填 `ISCSI_NAS_IP` / `ISCSI_STORAGE` 并设 `node.startup=automatic` |
+| **QNAP NAS** | 部分 VM 的存储后端；**已确认走 iSCSI**（非 NFS）；开机侧 iSCSI 等待已落地 | 型号、QTS 版本、是否接 C10KS、SSH/免密（含 console menu 是否关闭）、AC 恢复自启 | **必须优雅关机**：停完 VM/CT 后由编排 SSH 执行 `/sbin/poweroff`，排在「设 Ceph 标志」之前。不推荐 QNAP 原生 SNMP UPS 联动（独立计时难与编排对齐）。开机侧 `wait-ceph-ready` 已加 iSCSI 三层软等待（3260 端口 → `iscsiadm session` → `pvesm status`），让 NAS 优先就绪；**超时只警告、不阻止 VM**（iscsid 会自动重连 LUN）；部署时填 `ISCSI_NAS_IP` / `ISCSI_STORAGE` 并设 `node.startup=automatic` |
 
 **共同结论**：所有网络设备不进入 SSH 编排的逐节点关机列表；由编排末尾的 SNMP 关总输出统一断电，来电后 NMC 自动恢复输出，设备自启。需要单独插入编排步骤的设备有两类：**GPU 服务器**（第一批关，省电）与 **NVR**（服务器全关后、关总输出前，优雅关机）。VM 启动分三条路径（HA / onboot=1 / onboot=0），脚本不直接启停任何 VM。
 
@@ -294,7 +294,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | `primary/ups-shutdown` | 主机 `/usr/local/bin/` | 主机自身优雅关机（编排最后一步调用） |
 | `pve/ups-stop-guests` | 各 PVE 节点 `/usr/local/bin/` | **只停 VM/CT**（Ceph 客户端），节点与 Ceph 保持在线，供设标志前调用 |
 | `pve/ups-shutdown-pve` | 各 PVE 节点 `/usr/local/bin/` | 停 OSD → 停 mon/MGR → poweroff（VM 已由 up-stop-guests 停止） |
-| `pve/wait-ceph-ready` | **各** PVE 节点 `/usr/local/bin/` | 等 MON quorum → 反序清 6 标志（pause 最先）→ 等 iSCSI 三层就绪；**不启任何 VM/CT**。iSCSI 参数留空则跳过 |
+| `pve/wait-ceph-ready` | **各** PVE 节点 `/usr/local/bin/` | Ceph **硬拦截**：等 MON quorum → 反序清 6 标志（pause 最先）；iSCSI **软等待**：三层探测让 NAS 优先就绪，超时只警告放行；**不启任何 VM/CT** |
 | `pve/ha-lrm-override.conf` | 各节点 `/etc/systemd/system/pve-ha-lrm.service.d/override.conf` | 延迟 HA LRM 启动，等 Ceph 就绪后才允许 HA 拉起 guest |
 | `pve/guests-override.conf` | 各节点 `/etc/systemd/system/pve-guests.service.d/override.conf` | 延迟 `pve-guests`，让 `onboot: 1` 的 guest 晚于 Ceph 就绪启动 |
 | `pve/post-boot-unset-flags` | **各** PVE 节点 `/usr/local/bin/` | 手动补跑入口（等同 `wait-ceph-ready`），清标志用；不再启动 VM/CT |
@@ -376,17 +376,17 @@ cp pve/guests-override.conf  /etc/systemd/system/pve-guests.service.d/override.c
 systemctl daemon-reload
 ```
 
-两者都执行 `ExecStartPre=/usr/local/bin/wait-ceph-ready`：阻塞等到 `ceph osd dump` 能返回（MON quorum 成立），反序清 6 标志，再等 iSCSI 存储就绪，然后才允许服务启动。
+两者都执行 `ExecStartPre=/usr/local/bin/wait-ceph-ready`：**Ceph 硬拦截**——阻塞等到 `ceph osd dump` 能返回（MON quorum 成立）、反序清 6 标志；**iSCSI 软等待**——尽力等 NAS 优先就绪，超时只警告，然后允许服务启动。
 
 - **不要用 `HEALTH_OK` 作等待条件**：`pause`/`noout` 存在时 `ceph -s` 显示 `HEALTH_WARN: OSDMAP_FLAGS`，死等 HEALTH_OK 会永远等不到（标志正是脚本自己要清的）。
-- **iSCSI 三层等待**：`wait-ceph-ready` 依次检查 ① 3260 端口可达（`nc`，缺失时用 `/dev/tcp`）→ ② `iscsiadm -m session` 出现 NAS IP → ③ `pvesm status` 状态 active。端口通不代表 LUN 可用、会话建立不代表卷已激活，三层全过才放行。
+- **iSCSI 三层软等待**：`wait-ceph-ready` 依次检查 ① 3260 端口可达（`nc`，缺失时用 `/dev/tcp`）→ ② `iscsiadm -m session` 出现 NAS IP → ③ `pvesm status` 状态 active。端口通不代表 LUN 可用、会话建立不代表卷已激活，三层全过最理想；但**任一环超时只记警告、不阻止 VM 启动**——VM 连不上 LUN 仍能起，`iscsid` 会在 NAS 上线后自动重连会话。
 - **iSCSI 前置设置**（部署时一次性做，不进脚本）：
   ```bash
   iscsiadm -m node -p <NAS_IP>:3260 --op update -n node.startup -v automatic
   systemctl enable --now iscsid
   ```
-  不设 `node.startup=automatic`，重启后会话不会自动建立，等待必然超时。
-- **超时行为**：Ceph 与 iSCSI 共用 `MAX_WAIT`（默认 600 秒），任一段超时脚本返回非 0，阻止 HA / pve-guests 启动——宁可 VM 不启，也不能撞未清的 `pause` 或未就绪的 LUN。共用预算是为了不超出 drop-in 的 `TimeoutStartSec=660`。
+  不设 `node.startup=automatic`，重启后会话不会自动建立，软等待会白等满 120 秒——虽然不阻止启动，但拖慢了开机。
+- **超时行为**：Ceph 硬等 `MAX_WAIT`（默认 600 秒），超时返回非 0 阻止 HA / pve-guests 启动（宁可 VM 不启，也不能撞 `pause`）；iSCSI 软等 `ISCSI_WAIT`（默认 120 秒），超时只警告放行。两者分开计时，iSCSI 的 120 秒叠加在 Ceph 之后仍远小于 drop-in 的 `TimeoutStartSec=660`。
 - **第②类 VM 启动延迟**：节点级 `startall-onboot-delay` 当前按 180 秒（Web：节点 → System → Options → Start on boot delay，最大 300 秒），数量待补后可调整。
 
 ### 5. 普通 Linux 节点
@@ -407,7 +407,7 @@ chmod +x /usr/local/bin/ups-shutdown
 /usr/local/bin/post-boot-unset-flags
 ```
 
-它等价于 `wait-ceph-ready`：等 Ceph + 清标志 + 等 iSCSI，**不启动任何 VM/CT**。三类 VM 的 `onboot` 按真实意图设置即可：
+它等价于 `wait-ceph-ready`：Ceph 硬拦截 + 清标志 + iSCSI 软等待，**不启动任何 VM/CT**。三类 VM 的 `onboot` 按真实意图设置即可：
 
 - ① HA 管理的 guest：`onboot` 被 HA 忽略，无需特别设置
 - ② 非 HA 且要开机自启：`qm set <vmid> --onboot 1`，配 `startup: order=N,up=M`
@@ -424,8 +424,9 @@ chmod +x /usr/local/bin/ups-shutdown
 | `CEPH_NODES` | 编排脚本顶部 | PVE 节点，**顺序必须是无 MON 节点在前、有 MON 节点最后** |
 | `CEPH_FLAG_NODE` | 编排脚本顶部 | 执行 ceph 命令的节点，应是有 MON 且最后关的那台 |
 | `LINUX_NODES` | 编排脚本顶部 | 普通 Linux 节点，按实际主机名改 |
-| `WAIT_STORAGE_TIMEOUT=600` | `pve/wait-ceph-ready` | Ceph 与 iSCSI 共用总预算（兼容旧名 `WAIT_CEPH_TIMEOUT`）；超时返回非 0，阻止 HA / pve-guests 拉起 VM |
-| `ISCSI_NAS_IP` / `ISCSI_STORAGE` | `pve/wait-ceph-ready` | iSCSI 等待参数：NAS IP 与 pvesm 存储 ID。**留空即跳过 iSCSI 等待**；模型与供电待确认后填 |
+| `WAIT_STORAGE_TIMEOUT=600` | `pve/wait-ceph-ready` | **Ceph 硬等待**预算（兼容旧名 `WAIT_CEPH_TIMEOUT`）；超时返回非 0，阻止 HA / pve-guests 拉起 VM |
+| `ISCSI_WAIT=120` | `pve/wait-ceph-ready` | **iSCSI 软等待**上限；超时只记警告、不阻止 VM 启动（iscsid 会自动重连 LUN） |
+| `ISCSI_NAS_IP` / `ISCSI_STORAGE` | `pve/wait-ceph-ready` | iSCSI 探测参数：NAS IP 与 pvesm 存储 ID。**留空即跳过 iSCSI 等待**；模型与供电待确认后填 |
 | `startall-onboot-delay=180` | 各 PVE 节点 System → Options | 第②类 VM（非 HA + onboot=1）串行启动延迟，最大 300 秒；**数量待补，会变** |
 | `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机不执行 poweroff |
 | `UPS_OUTPUT_OFF=1` | 两个关机脚本顶部 | 1=关完服务器后主动关 UPS 总输出（含网络设备）；0=留给 NMC 低电量策略 |
@@ -444,7 +445,7 @@ chmod +x /usr/local/bin/ups-shutdown
 6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，6 个标志（含 pause）已清除；若 pause 未清，VM 启动会卡住。
 7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM 按三类配置核对：①HA guest 交给 HA（忽略 onboot）；②非 HA 要自启设 `onboot: 1`；③非 HA 不启设 `onboot: 0`，脚本绝不误启。
 7a. 每个 PVE 节点确认两个 drop-in 已就位（`systemctl cat pve-ha-lrm.service | grep ExecStartPre`、`systemctl cat pve-guests.service | grep ExecStartPre` 均显示 `wait-ceph-ready`）；`startall-onboot-delay=180` 已设（第②类数量待补后可调整）。
-7b. iSCSI（QNAP 信息补齐后）：`iscsiadm -m session | grep <NAS_IP>` 能在开机后自动出现；`pvesm status <storage>` 为 active；日志出现“iSCSI 存储已就绪”。若未填 `ISCSI_NAS_IP` 则日志为“跳过 iSCSI 等待”，此时 VM 仍可能先于 NAS 启动。
+7b. iSCSI（QNAP 信息补齐后）：`iscsiadm -m session | grep <NAS_IP>` 能在开机后自动出现；`pvesm status <storage>` 为 active；日志出现“iSCSI 存储已就绪”。若 NAS 尚未起来，日志应为“超时…仍放行 guest 启动”，且 VM 照常启动、NAS 上线后 LUN 自动重连——这才是软等待的预期行为，不是故障。
 8. NMC-G2 Web 确认「停电关机」阈值 30% 与「电池恢复后自动开机输出」已配置；`snmpset` 探测 RFC1628 控制组可写。
 9. 实测：拔市电后观察日志出现“已预约 N 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电；恢复市电确认全部自启，PVE 清标志。
 
@@ -454,7 +455,7 @@ chmod +x /usr/local/bin/ups-shutdown
 - **标志残留**：若某节点关机失败或编排中断，`noout` 等标志会一直留着，来电后需手动 `unset`（`wait-ceph-ready` / `post-boot-unset-flags` 幂等，可重复执行）。**`pause` 未清会导致所有 VM IO 冻结**，开机拦截必须可靠。
 - **pause 时序**：`pause` 只能在 VM/CT 全部停止后设置；若 VM 仍在运行就设，VM 会立即卡死。编排已把「停 VM」放在「设标志」之前，不要手工调整顺序。
 - **HA 抢跑**：HA manager 不感知 Ceph 状态，`shutdown_policy=freeze` 也不管来电启动时机；guest 启动失败后 HA 不重试、不迁移，直接进 error 需人工处理。两个 drop-in 是唯一拦截手段，漏装任一节点都有风险。
-- **iSCSI 抢跑**：HA 与 `pve-guests` 同样不检查 iSCSI 存储就绪，NAS 开机比 PVE 慢时 VM 会先于 LUN 启动、进 error 且不重试。`wait-ceph-ready` 的 iSCSI 三层等待是拦截手段，但**必须填 `ISCSI_NAS_IP` 才生效**——留空时跳过，等同不设防。另需确认 `node.startup=automatic`，否则重启后无会话、等待必然超时。
+- **iSCSI 无需硬拦截**：VM 连不上 LUN 仍能启动，`iscsid` 会在 NAS 上线后自动重连会话——这与 Ceph 的 `pause` 冻结 IO 有本质区别。`wait-ceph-ready` 对 iSCSI 只做软等待（让 NAS 优先就绪），超时只警告放行，不会因 NAS 故障拖垮整机启动。填 `ISCSI_NAS_IP` 才有等待窗口，另需确认 `node.startup=automatic`，否则重启后无会话、软等待白等满 120 秒。
 - **Ceph 未就绪时拒绝启 VM**：`wait-ceph-ready` 超时返回非 0 会阻止 HA / pve-guests 启动，VM 保持停机；修复 Ceph 后需重启服务或节点恢复，属有意设计（宁可不启，不可撞 `pause`）。
 - **第②类 VM 数量变化**：`startall-onboot-delay` 当前按 180 秒保守值；数量增加后要相应加大（最大 300 秒），否则后面的 VM 可能被 PVE 判为 skipped 且不再重试。
 - **MON 节点顺序**：必须先关无 MON 节点、最后关有 MON 节点；来电时反过来先开 MON 节点。顺序错了会反复丢 quorum。
