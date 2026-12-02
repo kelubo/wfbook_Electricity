@@ -1,0 +1,17 @@
+#!/bin/sh
+# NUT upssched 命令分发（无 FSD 编排版）
+# 部署到 /usr/bin/upssched-cmd，chmod +x
+
+case "$1" in
+  orchestrate)
+    logger -t ups "断电超时 300 秒，启动有序关机编排"
+    /usr/local/bin/ups-orchestrated-shutdown
+    ;;
+  emergency)
+    logger -t ups "电池低电量，启动紧急关机"
+    /usr/local/bin/ups-emergency-shutdown
+    ;;
+  *)
+    logger -t ups "upssched-cmd 收到未知参数: $1"
+    ;;
+esac

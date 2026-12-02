@@ -1,0 +1,18 @@
+#!/bin/bash
+# 普通 Linux 物理机优雅关机（由 NUT 主机 SSH 调用）
+# 部署到各普通节点 /usr/local/bin/ups-shutdown，chmod +x
+
+set -u
+LOG=/var/log/ups-shutdown.log
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+log "节点 $(hostname) 收到关机指令，开始优雅关机"
+
+# 按依赖顺序停服务：应用 → 容器 → 数据库（按实际修改）
+# systemctl stop myapp
+# systemctl stop docker
+# systemctl stop postgresql
+sleep 5
+
+log "节点 $(hostname) poweroff"
+systemctl poweroff

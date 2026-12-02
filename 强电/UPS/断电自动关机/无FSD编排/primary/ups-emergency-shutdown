@@ -1,0 +1,29 @@
+#!/bin/bash
+# 低电量紧急关机：跳过优雅停机，直接逐节点 poweroff
+# 部署到 NUT 主机 /usr/local/bin/ups-emergency-shutdown，chmod +x
+# 仅在 LOWBATT 触发；此时不再设 Ceph 标志（可能已来不及），优先保硬件
+
+set -u
+
+LOG=/var/log/ups-shutdown.log
+CEPH_NODES="pve1 pve2 pve3"
+LINUX_NODES="srv1 srv2"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no"
+
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+log "===== 电池低电量，紧急关机 ====="
+
+# 顺序：先停普通节点，再逐节点关 PVE，主机最后关
+for n in $LINUX_NODES; do
+  log "  紧急关闭 $n"
+  $SSH "root@$n" 'systemctl poweroff' >> "$LOG" 2>&1 || log "  警告：$n 紧急关机失败"
+done
+
+for n in $CEPH_NODES; do
+  log "  紧急关闭 $n"
+  $SSH "root@$n" 'systemctl poweroff' >> "$LOG" 2>&1 || log "  警告：$n 紧急关机失败"
+done
+
+log "  主机紧急关机"
+systemctl poweroff

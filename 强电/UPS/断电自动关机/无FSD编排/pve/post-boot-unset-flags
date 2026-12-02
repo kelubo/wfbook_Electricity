@@ -1,0 +1,25 @@
+#!/bin/bash
+# 来电后清除 Ceph 维护标志（幂等，可重复执行）
+# 部署到任一 PVE 节点 /usr/local/bin/post-boot-unset-flags，chmod +x
+# 建议做成 systemd oneshot 服务开机自启
+
+set -u
+LOG=/var/log/ups-shutdown.log
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+# 等待 quorum 恢复健康（最多 5 分钟）
+for i in $(seq 1 30); do
+  if ceph -s 2>/dev/null | grep -q 'health: HEALTH_OK'; then
+    break
+  fi
+  if [ "$i" -eq 30 ]; then
+    log "警告：5 分钟内集群未达 HEALTH_OK，仍尝试清除标志"
+  fi
+  sleep 10
+done
+
+log "来电恢复：清除 Ceph 维护标志"
+for flag in noout norecover norebalance nobackfill nodown; do
+  ceph osd unset "$flag" >> "$LOG" 2>&1
+  log "  已 unset $flag"
+done
