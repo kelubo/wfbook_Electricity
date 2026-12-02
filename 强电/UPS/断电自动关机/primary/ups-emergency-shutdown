@@ -9,6 +9,7 @@ LOG=/var/log/ups-shutdown.log
 CEPH_NODES="pve1 pve2 pve3"
 LINUX_NODES="srv1 srv2"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no"
+HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机保持运行
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
 
@@ -25,5 +26,9 @@ for n in $CEPH_NODES; do
   $SSH "root@$n" 'systemctl poweroff' >> "$LOG" 2>&1 || log "  警告：$n 紧急关机失败"
 done
 
-log "  主机紧急关机"
-systemctl poweroff
+if [ "$HOST_SHUTDOWN" -eq 1 ]; then
+  log "  主机紧急关机"
+  systemctl poweroff
+else
+  log "  HOST_SHUTDOWN=0，主机保持运行（等待来电或电池耗尽自然断电）"
+fi

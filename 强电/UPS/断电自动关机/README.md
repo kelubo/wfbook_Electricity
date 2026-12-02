@@ -28,6 +28,29 @@ FSD（Forced Shutdown）是 NUT 的广播式强制关机：主机 `upsmon -c fsd
 - **网关、交换机等网络设备也须接 UPS**，否则 SSH 编排链路会断。
 - NMC-G2 支持 SNMP v1/v2c/v3、RFC1628 标准 MIB 与 EPPC MIB。
 
+## 主机选型：x86 物理机 vs 树莓派
+
+两者都满足"独立物理机"要求，区别在**来电自启**：
+
+| | x86 物理机 | 树莓派 |
+|---|---|---|
+| 来电自启 | BIOS 设 AC Recovery = Power On 即可 | 无 BIOS，执行 `poweroff` 后即使 5V 仍在也不会自启 |
+| 功耗 | 30～100 W | 5～15 W（同样电池容量下续航长得多） |
+| 主机是否关机 | 关（最后一步） | **不关**，一直运行 |
+| 适用 | 有机房现成机器 | 推荐，省电、体积小 |
+
+**树莓派配置方法**：把 `ups-orchestrated-shutdown` 和 `ups-emergency-shutdown` 顶部的 `HOST_SHUTDOWN` 改为 `0`，编排/紧急脚本执行完所有节点关机后，主机不再自行 `poweroff`，而是保持运行等待来电。
+
+为什么这样更可靠：树莓派功耗极低，不关机没有实际负担；若市电长时间不来导致电池耗尽，5V 会**真正断电**，来电恢复供电相当于重新插电，树莓派会自动启动——反而避开了 `poweroff` 后不自启的坑。真的把电池耗尽属于供电系统容量规划问题，不是软件能解决的。
+
+树莓派其余部署要点：
+
+- **系统**：Raspberry Pi OS Lite，装 `nut nut-server nut-client snmp`；`snmp-ups` 驱动在 ARM 上正常支持，`ups.conf` 照抄即可。
+- **网络**：用有线网口，不用 WiFi——WiFi 依赖 AP，AP 重启期间 NUT 会失联。
+- **存储**：NUT 日志持续写，建议高耐久 SD 卡（SanDisk Max Endurance）或 USB SSD；日志可放 tmpfs 减少写入。
+- **供电**：USB-C 电源适配器质量要好，确保电池耗尽再恢复时输出稳定。
+- **时间**：无板载 RTC，长时间断电后来电时间可能不准（依赖 NTP 同步）；要精确日志可加 DS3231 RTC 模块。
+
 ## 关机顺序（务必理解）
 
 ```
@@ -156,6 +179,7 @@ chmod +x /usr/local/bin/ups-shutdown
 | `emergency 30` | `upssched.conf` | 电池低电量兜底，一般 30 秒够 |
 | `WAIT_ROUNDS=24` × `WAIT_INTERVAL=5` | 编排脚本 | 单节点最长等待 120 秒。VM 多时可加大，但会拉长总时长 |
 | `CEPH_NODES` / `LINUX_NODES` | 编排脚本顶部 | 按实际主机名改 |
+| `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机保持运行 |
 
 ## 验证清单
 
@@ -165,7 +189,7 @@ chmod +x /usr/local/bin/ups-shutdown
 4. 确认 PVE `ha.shutdown_policy=freeze` 已生效。
 5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：标志是否设置成功、节点是否按序下线。
 6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，标志已清除。
-7. 所有节点 BIOS 开 AC Recovery = Power On；PVE VM 设 `qm set <vmid> --onboot 1`。
+7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM 设 `qm set <vmid> --onboot 1`。
 
 ## 已知风险
 

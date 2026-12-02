@@ -13,6 +13,7 @@ LINUX_NODES="srv1 srv2"               # 按实际主机名修改
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no"
 WAIT_ROUNDS=24                        # 等待单节点下线的轮数
 WAIT_INTERVAL=5                       # 每轮间隔秒数，最长 24*5=120 秒
+HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机保持运行
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
 
@@ -87,6 +88,10 @@ for n in $CEPH_NODES; do
   fi
 done
 
-# ---------- 步骤 4：主机自己最后关机 ----------
-log "步骤 4/4：主机最后关机"
-/usr/local/bin/ups-shutdown >> "$LOG" 2>&1
+# ---------- 步骤 4：主机自己最后关机（树莓派可跳过）----------
+if [ "$HOST_SHUTDOWN" -eq 1 ]; then
+  log "步骤 4/4：主机最后关机"
+  /usr/local/bin/ups-shutdown >> "$LOG" 2>&1
+else
+  log "步骤 4/4：HOST_SHUTDOWN=0，主机保持运行（等待来电或电池耗尽自然断电）"
+fi
