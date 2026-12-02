@@ -94,7 +94,7 @@ OID 前缀 `.1.3.6.1.2.1.33.1.8` 的含义：`1.3.6.1` 是 ISO 标准树，`.2` 
 
 `upsStartupAfterDelay=0` 与 `upsAutoRestart=1` 看似重复，实则管不同场景：前者是显式预约的一次性开机动作，后者是被动停机后的恢复策略，二者互为冗余。
 
-**完整流程图**（GitHub 可直接渲染）
+**流程图一：关机流程**（断电后的有序停机，GitHub 可直接渲染）
 
 ```mermaid
 flowchart TD
@@ -112,15 +112,25 @@ flowchart TD
         G3 --> G4[".2.0 = N<br/>触发关输出倒计时"]
     end
     G --> G1
-    G4 --> H["主机自关(x86) / 保持运行(树莓派)"]
+    G4 --> H["主机收尾<br/>x86 自关 / 树莓派保持运行"]
     H --> I["N 秒后 UPS 关输出<br/>电池停止放电"]
-    I --> J["等待市电恢复<br/>NMC 仍在线监测"]
-    J --> K["NMC 自动开输出<br/>预约开机 + autoRestart"]
-    K --> L["设备自启<br/>BIOS AC Recovery / VM onboot"]
-    L --> M["PVE 清 Ceph 标志<br/>post-boot-unset-flags"]
 ```
 
-时序硬约束：SNMP 写入必须发生在**主机自关之前、所有服务器关机之后**。主机一 `poweroff` 就发不出 SNMP；提前关输出则会切断 SSH 链路，编排跑不完。
+时序硬约束：SNMP 写入必须发生在**主机自关之前、所有服务器关机之后**。主机一 `poweroff` 就发不出 SNMP；提前关输出则会切断 SSH 链路，编排跑不完。编排中途若市电恢复，每个节点关机前都会复查 `ups.status`，发现 OL 立即中止后续关机。
+
+**流程图二：开机流程**（来电后的自动恢复，与关机流程相对独立）
+
+```mermaid
+flowchart TD
+    A["市电恢复"] --> B["UPS 转回在线<br/>NMC 全程在线未掉电"]
+    B --> C["NMC 自动开输出<br/>预约开机 + autoRestart"]
+    C --> D["网络设备先起<br/>交换机、网关就绪"]
+    D --> E["服务器自启<br/>BIOS AC Recovery / VM onboot"]
+    E --> F["PVE 执行 post-boot-unset-flags<br/>清除 Ceph 维护标志"]
+    F --> G["集群恢复 HEALTH_OK"]
+```
+
+开机流程全程无需人工介入。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力；若延时窗口内来电导致输出短暂重启，各节点同样会随输出恢复而上电。
 
 部署前先探测 NMC-G2 是否开放了写对象（只读 community 无权写）：
 
