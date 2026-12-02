@@ -24,3 +24,15 @@ for flag in pause nodown nobackfill norebalance norecover noout; do
   ceph osd unset "$flag" >> "$LOG" 2>&1
   log "  已 unset $flag"
 done
+
+# 标志清除后再启动本机 guest（严格遵循官方「先清标志、后启 guest」顺序）
+# 前提：guest 不要设 onboot=1，否则开机即启动会撞上尚未清除的 pause。
+# HA 管理的 guest 由 HA 在集群健康后自行拉起；这里对已运行的执行 start 会报错，忽略即可。
+for vmid in $(qm list 2>/dev/null | awk 'NR>1 {print $1}'); do
+  qm start "$vmid" >> "$LOG" 2>&1 || true
+  log "  已启动 VM $vmid"
+done
+for ctid in $(pct list 2>/dev/null | awk 'NR>1 {print $1}'); do
+  pct start "$ctid" >> "$LOG" 2>&1 || true
+  log "  已启动 CT $ctid"
+done

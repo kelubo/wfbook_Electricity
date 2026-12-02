@@ -30,7 +30,7 @@ GPU 服务器×3  普通 Linux 节点  PVE 节点 1/2/3  NVR
 
 ## 断电终态与电池保护
 
-关机流程跑完后，理想终态是**所有服务器已安全关机，随即由编排主动关闭 UPS 总输出**——网络设备、树莓派、服务器同时断电，电池立即停止放电。来电后 NMC 自动恢复输出，所有设备一起上电：节点靠 BIOS AC Recovery 自启、VM 靠 `onboot=1` 自启、PVE 执行 `post-boot-unset-flags` 清 Ceph 标志。
+关机流程跑完后，理想终态是**所有服务器已安全关机，随即由编排主动关闭 UPS 总输出**——网络设备、树莓派、服务器同时断电，电池立即停止放电。来电后 NMC 自动恢复输出，所有设备一起上电：节点靠 BIOS AC Recovery、VM 由 `post-boot-unset-flags` 清完 Ceph 标志后启动（不设 `onboot=1`）。
 
 为什么不逐个关网络设备：绝大多数交换机没有关机命令（华为等厂商明确答复 CLI 只能 `reboot`），“关网络设备”实际就是切电源；而一旦切断交换机，树莓派就失去通往 NMC 的网络路径，既读不到 UPS 状态，也发不出来电后的恢复指令。所以让 UPS 关总输出是最干净的做法——**所有设备同进同退，没有控制回路的死结**。
 
@@ -121,17 +121,24 @@ flowchart TD
 
 时序硬约束：SNMP 写入必须发生在**主机自关之前、所有服务器关机之后**。主机一 `poweroff` 就发不出 SNMP；提前关输出则会切断 SSH 链路，编排跑不完。编排中途若市电恢复，每个节点关机前都会复查 `ups.status`，发现 OL 立即中止后续关机。
 
-**流程图二：开机流程**（来电后的自动恢复，与关机流程相对独立）
+**流程图二：开机流程**（来电后的自动恢复，与关机流程相对独立，依据 Proxmox 官方顺序）
 
 ```mermaid
 flowchart TD
     A["市电恢复"] --> B["UPS 转回在线<br/>NMC 全程在线未掉电"]
     B --> C["NMC 自动开输出<br/>预约开机 + autoRestart"]
-    C --> D["网络设备先起<br/>交换机、网关就绪"]
-    D --> E["服务器自启<br/>BIOS AC Recovery / VM onboot"]
-    E --> F["PVE 执行 post-boot-unset-flags<br/>反序清除 6 个标志，pause 最先"]
-    F --> G["集群恢复 HEALTH_OK"]
+    C --> D["网络设备先起<br/>交换机、网关就绪，管理通路恢复"]
+    D --> E["服务器硬件上电<br/>GPU/普通节点 BIOS AC Recovery<br/>PVE 先开有 MON 的节点"]
+    E --> F["Ceph 服务全部就绪<br/>MON/OSD/mgr 起来，验证 ceph -s"]
+    F --> G["反序清除 6 个 OSD 标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout"]
+    G --> H["启动 VM / CT<br/>pause 已清，IO 正常<br/>HA guest 自动拉起"]
+    H --> I["集群恢复 HEALTH_OK"]
 ```
+
+开机顺序的两个硬约束（与关机侧严格对称）：
+
+1. **先开有 MON 的节点**——关机时先关无 MON、有 MON 最后；来电时反过来，MON 节点先起，才能尽快恢复 quorum。
+2. **pause 必须先清，再启动 VM**——`pause` 冻结所有客户端 IO，若 VM 在标志清除前启动，其 IO 会被直接冻结、卡死。所以顺序是「Ceph 服务全就绪 → 反序清 6 标志 → 再启 guest」，不能颠倒。`post-boot-unset-flags` 脚本内已等待 `ceph -s` 达 HEALTH_OK 后再清标志。
 
 开机流程全程无需人工介入。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力；若延时窗口内来电导致输出短暂重启，各节点同样会随输出恢复而上电。
 
@@ -144,7 +151,9 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 第一条设 `upsShutdownType=output` 是安全的（仅定义后续动作类型，不触发关机）。若报 `noSuchObject` 或权限错误，说明未实现 RFC1628 控制组，把脚本的 `UPS_OUTPUT_OFF` 改为 `0`，退回用 NMC Web 的「关机排程」设“UPS 关闭 + 来电恢复输出”。RW community 仅限内网使用，不要用 `public` / `private` 这类默认值。
 
-**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器几乎同时上电 → 服务器 BIOS AC Recovery、VM `onboot=1` → PVE 执行 `post-boot-unset-flags` 清标志。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
+**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器硬件上电（服务器靠 BIOS AC Recovery，PVE 节点有 MON 的先起）→ Ceph 服务就绪 → `post-boot-unset-flags` 反序清 6 标志 → **最后启动 VM/CT**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
+
+⚠️ **VM 不要设 `onboot=1`**：开机即启动会撞上尚未清除的 `pause`，导致 IO 冻结。正确做法是由 `post-boot-unset-flags` 在清完标志后统一 `qm start` / `pct start`（脚本已含此步）。HA 管理的 guest 由 HA 在集群健康后接管拉起。
 
 - **树莓派**：`UPS_OUTPUT_DELAY=10`，编排结束后 10 秒断电，来电自动启动；`HOST_SHUTDOWN=0` 表示不主动执行 `poweroff`，与“被 UPS 断电后自动上电”不矛盾。
 - **x86 主机**：`HOST_SHUTDOWN=1` 时必须把 `UPS_OUTPUT_DELAY` 改为 `180`（大于主机 poweroff 耗时），否则主机还没关完就被硬断电。
@@ -263,7 +272,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | `primary/ups-shutdown` | 主机 `/usr/local/bin/` | 主机自身优雅关机（编排最后一步调用） |
 | `pve/ups-stop-guests` | 各 PVE 节点 `/usr/local/bin/` | **只停 VM/CT**（Ceph 客户端），节点与 Ceph 保持在线，供设标志前调用 |
 | `pve/ups-shutdown-pve` | 各 PVE 节点 `/usr/local/bin/` | 停 OSD → 停 mon/MGR → poweroff（VM 已由 up-stop-guests 停止） |
-| `pve/post-boot-unset-flags` | 任一 PVE 节点 `/usr/local/bin/` | 来电后按反序清除 6 个标志（pause 最先清） |
+| `pve/post-boot-unset-flags` | **各** PVE 节点 `/usr/local/bin/` | 来电后反序清 6 标志（pause 最先，幂等）→ 再启本机 VM/CT |
 | `secondary/ups-shutdown` | 普通 Linux 节点 `/usr/local/bin/` | 停数据库/应用 → poweroff |
 
 所有脚本和配置文件中的占位符（`<NMC_IP>`、`<强密码>`、`CEPH_NODES`、`CEPH_FLAG_NODE`、`GPU_NODES`、`LINUX_NODES`）部署前必须替换。
@@ -342,11 +351,13 @@ chmod +x /usr/local/bin/ups-shutdown
 
 ### 6. 来电恢复
 
-在任一 PVE 节点上，等 `ceph -s` 显示 HEALTH_OK 后执行（脚本内已等待，可重复执行）：
+在**每个** PVE 节点部署 `post-boot-unset-flags`，建议做成 systemd oneshot 开机自启。脚本内会等待 `ceph -s` 达 HEALTH_OK（最多 5 分钟），然后反序清 6 标志（幂等，多节点重复执行无害），最后启动**本机**的 VM/CT：
 
 ```bash
 /usr/local/bin/post-boot-unset-flags
 ```
+
+**前提**：guest 不要设 `onboot=1`（`qm set <vmid> --onboot 0`），否则开机即启动会撞上尚未清除的 `pause`。HA 管理的 guest 由 HA 在集群健康后自行拉起，脚本对已运行实例执行 start 会报错但已忽略，幂等无害。
 
 ## 关键参数
 
@@ -374,7 +385,7 @@ chmod +x /usr/local/bin/ups-shutdown
 4. 确认 PVE `ha.shutdown_policy=freeze` 已生效。
 5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：顺序是否为 GPU → 普通节点 → 停 VM/CT → `ceph -s` → 设 6 标志 → 逐节点关 PVE（先无 MON）。
 6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，6 个标志（含 pause）已清除；若 pause 未清，VM 启动会卡住。
-7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM 设 `qm set <vmid> --onboot 1`。
+7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM **不要**设 `onboot=1`（设 `--onboot 0`），由 `post-boot-unset-flags` 清标志后启动；HA guest 由 HA 拉起。
 8. NMC-G2 Web 确认「停电关机」阈值 30% 与「电池恢复后自动开机输出」已配置；`snmpset` 探测 RFC1628 控制组可写。
 9. 实测：拔市电后观察日志出现“已预约 N 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电；恢复市电确认全部自启，PVE 清标志。
 
