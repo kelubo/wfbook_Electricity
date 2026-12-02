@@ -1,0 +1,49 @@
+#!/bin/bash
+# 等待 Ceph MON quorum 成立后反序清除维护标志；不启动任何 VM/CT。
+#
+# 作为 pve-ha-lrm.service 与 pve-guests.service 的 ExecStartPre，
+# 把「HA 拉起」「onboot 自启」两条启动路径都拦在 Ceph 就绪之后，
+# 避免 guest 在 pause 标志尚未清除时启动导致 IO 被冻结。
+#
+# 部署到每个 PVE 节点的 /usr/local/bin/wait-ceph-ready，chmod +x。
+# 幂等：多节点、多服务重复执行无害。
+
+set -u
+LOG=/var/log/ups-shutdown.log
+MAX_WAIT=${WAIT_CEPH_TIMEOUT:-600}     # 最长等待 10 分钟，按需调整
+INTERVAL=5
+# 顺序与设置时相反：pause 必须最先清除，否则客户端 IO 一直被冻结
+FLAGS="pause nodown nobackfill norebalance norecover noout"
+
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+# 等待条件：ceph osd dump 能执行 —— 说明 MON quorum 成立、集群能响应管理操作。
+# 不要等 HEALTH_OK：pause/noout 等标志存在时必然显示 HEALTH_WARN(OSDMAP_FLAGS)，
+# 而清标志正是本脚本的职责，死等 HEALTH_OK 会永远等不到。
+log "等待 Ceph MON quorum（最长 ${MAX_WAIT} 秒）"
+elapsed=0
+ready=0
+while [ "$elapsed" -lt "$MAX_WAIT" ]; do
+  if timeout 10 ceph osd dump >/dev/null 2>&1; then
+    ready=1
+    break
+  fi
+  sleep "$INTERVAL"
+  elapsed=$((elapsed + INTERVAL))
+done
+
+if [ "$ready" -ne 1 ]; then
+  # 返回非 0，阻止 HA / pve-guests 启动：宁可 guest 不启，也不能撞上未清的 pause。
+  # 修复 Ceph 后重启对应服务（或重启节点）即可恢复。
+  log "错误：${MAX_WAIT} 秒内 Ceph 未就绪，已阻止 guest 启动（请检查 ceph -s）"
+  exit 1
+fi
+
+log "Ceph MON quorum 已就绪（等待 ${elapsed} 秒），反序清除维护标志"
+for flag in $FLAGS; do
+  if ceph osd unset "$flag" >> "$LOG" 2>&1; then
+    log "  已 unset $flag"
+  else
+    log "  警告：unset $flag 失败（脚本幂等，可重试）"
+  fi
+done

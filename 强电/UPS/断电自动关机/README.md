@@ -30,7 +30,7 @@ GPU 服务器×3  普通 Linux 节点  PVE 节点 1/2/3  NVR
 
 ## 断电终态与电池保护
 
-关机流程跑完后，理想终态是**所有服务器已安全关机，随即由编排主动关闭 UPS 总输出**——网络设备、树莓派、服务器同时断电，电池立即停止放电。来电后 NMC 自动恢复输出，所有设备一起上电：节点靠 BIOS AC Recovery、VM 由 `post-boot-unset-flags` 清完 Ceph 标志后启动（不设 `onboot=1`）。
+关机流程跑完后，理想终态是**所有服务器已安全关机，随即由编排主动关闭 UPS 总输出**——网络设备、树莓派、服务器同时断电，电池立即停止放电。来电后 NMC 自动恢复输出，所有设备一起上电：节点靠 BIOS AC Recovery；VM 按各自配置分三条路径启动（HA 拉起 / `pve-guests` 拉起 / 保持停机），两条自动路径都先等 Ceph 就绪、标志清除。
 
 为什么不逐个关网络设备：绝大多数交换机没有关机命令（华为等厂商明确答复 CLI 只能 `reboot`），“关网络设备”实际就是切电源；而一旦切断交换机，树莓派就失去通往 NMC 的网络路径，既读不到 UPS 状态，也发不出来电后的恢复指令。所以让 UPS 关总输出是最干净的做法——**所有设备同进同退，没有控制回路的死结**。
 
@@ -130,15 +130,21 @@ flowchart TD
     C --> D["网络设备先起<br/>交换机、网关就绪，管理通路恢复"]
     D --> E["服务器硬件上电<br/>GPU/普通节点 BIOS AC Recovery<br/>PVE 先开有 MON 的节点"]
     E --> F["Ceph 服务全部就绪<br/>MON/OSD/mgr 起来，验证 ceph -s"]
-    F --> G["反序清除 6 个 OSD 标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout"]
-    G --> H["启动 VM / CT<br/>pause 已清，IO 正常<br/>HA guest 自动拉起"]
-    H --> I["集群恢复 HEALTH_OK"]
+    F --> G["wait-ceph-ready 反序清 6 标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout"]
+    G --> H{"按 VM 配置分三条路径"}
+    H --> H1["① HA 管理<br/>pve-ha-lrm 延迟启动后<br/>由 HA 拉起<br/>onboot 设置被忽略"]
+    H --> H2["② 非 HA + onboot=1<br/>pve-guests 延迟启动后<br/>按启动顺序+延迟拉起"]
+    H --> H3["③ 非 HA + onboot=0<br/>无服务触碰<br/>保持停机"]
+    H1 --> I["集群恢复 HEALTH_OK"]
+    H2 --> I
+    H3 --> I
 ```
 
-开机顺序的两个硬约束（与关机侧严格对称）：
+开机顺序的三个硬约束（与关机侧严格对称）：
 
 1. **先开有 MON 的节点**——关机时先关无 MON、有 MON 最后；来电时反过来，MON 节点先起，才能尽快恢复 quorum。
-2. **pause 必须先清，再启动 VM**——`pause` 冻结所有客户端 IO，若 VM 在标志清除前启动，其 IO 会被直接冻结、卡死。所以顺序是「Ceph 服务全就绪 → 反序清 6 标志 → 再启 guest」，不能颠倒。`post-boot-unset-flags` 脚本内已等待 `ceph -s` 达 HEALTH_OK 后再清标志。
+2. **pause 必须先清，再启动 VM**——`pause` 冻结所有客户端 IO，若 VM 在标志清除前启动，其 IO 会被直接冻结、卡死。所以顺序是「Ceph 服务全就绪 → 反序清 6 标志 → 再启 guest」，不能颠倒。
+3. **HA 拉起由延迟拦截**——HA manager 只看 corosync quorum 和节点在线状态，**完全不感知 Ceph 健康度**；`shutdown_policy=freeze` 只管"关机时不迁移"，不管来电后的启动时机。必须用 `ExecStartPre` 延迟 `pve-ha-lrm.service`，等 Ceph 就绪、标志清完才让 HA 开始拉起 guest。
 
 开机流程全程无需人工介入。树莓派主机在 UPS 输出关闭后 5V 真正断电，来电恢复供电相当于重新插电而自动启动，不依赖 `poweroff` 后的自启能力；若延时窗口内来电导致输出短暂重启，各节点同样会随输出恢复而上电。
 
@@ -151,9 +157,21 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 第一条设 `upsShutdownType=output` 是安全的（仅定义后续动作类型，不触发关机）。若报 `noSuchObject` 或权限错误，说明未实现 RFC1628 控制组，把脚本的 `UPS_OUTPUT_OFF` 改为 `0`，退回用 NMC Web 的「关机排程」设“UPS 关闭 + 来电恢复输出”。RW community 仅限内网使用，不要用 `public` / `private` 这类默认值。
 
-**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器硬件上电（服务器靠 BIOS AC Recovery，PVE 节点有 MON 的先起）→ Ceph 服务就绪 → `post-boot-unset-flags` 反序清 6 标志 → **最后启动 VM/CT**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
+**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器硬件上电（服务器靠 BIOS AC Recovery，PVE 节点有 MON 的先起）→ Ceph 服务就绪 → 各节点 `wait-ceph-ready` 反序清 6 标志 → **按各 VM 配置走三条启动路径**。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
 
-⚠️ **VM 不要设 `onboot=1`**：开机即启动会撞上尚未清除的 `pause`，导致 IO 冻结。正确做法是由 `post-boot-unset-flags` 在清完标志后统一 `qm start` / `pct start`（脚本已含此步）。HA 管理的 guest 由 HA 在集群健康后接管拉起。
+### 三类 VM 的启动路径（核心原则：脚本不直接启停任何 VM）
+
+| 类别 | 配置 | 谁来拉起 | 如何保证不撞 `pause` |
+|---|---|---|---|
+| ① HA 管理 | 在 `/etc/pve/ha/resources.cfg` 中 | **HA manager**，忽略 `onboot` 与 `boot order` | `pve-ha-lrm.service` 挂 `ExecStartPre=wait-ceph-ready`，延迟到 Ceph 就绪后才启动 LRM |
+| ② 非 HA、开机自启 | `onboot: 1` | **`pve-guests.service`**，按 `startup: order=N,up=M` 串行 | `pve-guests.service` 同样挂 `ExecStartPre=wait-ceph-ready`；可叠加 `startall-onboot-delay` |
+| ③ 非 HA、开机不启 | `onboot: 0` | **无人拉起**，保持停机 | 没有任何服务去碰它，脚本不遍历 `qm list` 全量启动 |
+
+> **关键修正**：早期版本让 `post-boot-unset-flags` 清完标志后 `qm start` 所有 guest，会误启第③类（用户明确有开机不启动的 VM）。现改为脚本只做「等 Ceph + 清标志」，启动交还给各自的服务路径。
+
+**⚠️ HA 抢跑问题**：HA manager 不感知 Ceph 状态，节点一重新加入集群就发现 guest 期望状态是 `started` 并命令 LRM 拉起——此时 Ceph 可能未就绪或 `pause` 未清。更麻烦的是社区确认 **guest 启动失败后 HA 不重试、不迁移**，直接进 error 状态需人工处理；Proxmox 员工也明确 HA 不理会 guest 的 boot delay。因此必须用 systemd drop-in 延迟 LRM，见「部署步骤 4」。
+
+**第二类 VM 数量待确认**：数量会变，决定 `startall-onboot-delay` 取值（节点级，最大 300 秒）。当前按保守值 **180 秒**配置，后续按实际数量调整；数量变化不影响 Ceph 等待逻辑，只影响串行启动耗时。已记录待办。
 
 - **树莓派**：`UPS_OUTPUT_DELAY=10`，编排结束后 10 秒断电，来电自动启动；`HOST_SHUTDOWN=0` 表示不主动执行 `poweroff`，与“被 UPS 断电后自动上电”不矛盾。
 - **x86 主机**：`HOST_SHUTDOWN=1` 时必须把 `UPS_OUTPUT_DELAY` 改为 `180`（大于主机 poweroff 耗时），否则主机还没关完就被硬断电。
@@ -185,8 +203,9 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | **无线控制器 AC** | 已接 UPS | 型号、数量 | 同上 |
 | **无线 AP** | 已接 UPS（经 PoE 交换机） | 型号、数量 | 同上 |
 | **其他网络安全设备**（防火墙等） | 已接 UPS | 型号、数量 | 同上 |
+| **第二类 VM**（非 HA + onboot=1） | 由 `pve-guests.service` 在 Ceph 就绪后拉起；`startall-onboot-delay` 当前 180 秒 | **数量（会变）** | 数量的变化只影响串行启动耗时与延迟取值（最大 300 秒），不影响 Ceph 等待逻辑；确认后调整 `startall-onboot-delay` |
 
-**共同结论**：所有网络设备不进入 SSH 编排的逐节点关机列表；由编排末尾的 SNMP 关总输出统一断电，来电后 NMC 自动恢复输出，设备自启。需要单独插入编排步骤的设备有两类：**GPU 服务器**（第一批关，省电）与 **NVR**（服务器全关后、关总输出前，优雅关机）。
+**共同结论**：所有网络设备不进入 SSH 编排的逐节点关机列表；由编排末尾的 SNMP 关总输出统一断电，来电后 NMC 自动恢复输出，设备自启。需要单独插入编排步骤的设备有两类：**GPU 服务器**（第一批关，省电）与 **NVR**（服务器全关后、关总输出前，优雅关机）。VM 启动分三条路径（HA / onboot=1 / onboot=0），脚本不直接启停任何 VM。
 
 ## 主机选型：x86 物理机 vs 树莓派
 
@@ -272,7 +291,10 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | `primary/ups-shutdown` | 主机 `/usr/local/bin/` | 主机自身优雅关机（编排最后一步调用） |
 | `pve/ups-stop-guests` | 各 PVE 节点 `/usr/local/bin/` | **只停 VM/CT**（Ceph 客户端），节点与 Ceph 保持在线，供设标志前调用 |
 | `pve/ups-shutdown-pve` | 各 PVE 节点 `/usr/local/bin/` | 停 OSD → 停 mon/MGR → poweroff（VM 已由 up-stop-guests 停止） |
-| `pve/post-boot-unset-flags` | **各** PVE 节点 `/usr/local/bin/` | 来电后反序清 6 标志（pause 最先，幂等）→ 再启本机 VM/CT |
+| `pve/wait-ceph-ready` | **各** PVE 节点 `/usr/local/bin/` | 等 MON quorum 成立 → 反序清 6 标志（pause 最先，幂等）；**不启任何 VM/CT** |
+| `pve/ha-lrm-override.conf` | 各节点 `/etc/systemd/system/pve-ha-lrm.service.d/override.conf` | 延迟 HA LRM 启动，等 Ceph 就绪后才允许 HA 拉起 guest |
+| `pve/guests-override.conf` | 各节点 `/etc/systemd/system/pve-guests.service.d/override.conf` | 延迟 `pve-guests`，让 `onboot: 1` 的 guest 晚于 Ceph 就绪启动 |
+| `pve/post-boot-unset-flags` | **各** PVE 节点 `/usr/local/bin/` | 手动补跑入口（等同 `wait-ceph-ready`），清标志用；不再启动 VM/CT |
 | `secondary/ups-shutdown` | 普通 Linux 节点 `/usr/local/bin/` | 停数据库/应用 → poweroff |
 
 所有脚本和配置文件中的占位符（`<NMC_IP>`、`<强密码>`、`CEPH_NODES`、`CEPH_FLAG_NODE`、`GPU_NODES`、`LINUX_NODES`）部署前必须替换。
@@ -331,8 +353,9 @@ SHUTDOWNCMD "/usr/local/bin/ups-shutdown"
 ### 4. PVE 节点
 
 ```bash
-cp pve/ups-shutdown-pve pve/post-boot-unset-flags /usr/local/bin/
-chmod +x /usr/local/bin/ups-shutdown-pve /usr/local/bin/post-boot-unset-flags
+cp pve/ups-stop-guests pve/ups-shutdown-pve pve/wait-ceph-ready pve/post-boot-unset-flags /usr/local/bin/
+chmod +x /usr/local/bin/ups-stop-guests /usr/local/bin/ups-shutdown-pve \
+         /usr/local/bin/wait-ceph-ready /usr/local/bin/post-boot-unset-flags
 ```
 
 `datacenter.cfg` 仍需设 `ha: shutdown_policy=freeze`——本方案虽不用 FSD，但来电自启瞬间 HA 仍可能尝试迁移，freeze 可避免：
@@ -340,6 +363,21 @@ chmod +x /usr/local/bin/ups-shutdown-pve /usr/local/bin/post-boot-unset-flags
 ```bash
 pvesh set /cluster/options -ha.shutdown_policy freeze
 ```
+
+**关键：延迟 HA 与 pve-guests，堵住"VM 抢跑"**。在每个 PVE 节点装两个 systemd drop-in：
+
+```bash
+mkdir -p /etc/systemd/system/pve-ha-lrm.service.d /etc/systemd/system/pve-guests.service.d
+cp pve/ha-lrm-override.conf  /etc/systemd/system/pve-ha-lrm.service.d/override.conf
+cp pve/guests-override.conf  /etc/systemd/system/pve-guests.service.d/override.conf
+systemctl daemon-reload
+```
+
+两者都执行 `ExecStartPre=/usr/local/bin/wait-ceph-ready`：阻塞等到 `ceph osd dump` 能返回（MON quorum 成立），再反序清 6 标志，然后才允许服务启动。
+
+- **不要用 `HEALTH_OK` 作等待条件**：`pause`/`noout` 存在时 `ceph -s` 显示 `HEALTH_WARN: OSDMAP_FLAGS`，死等 HEALTH_OK 会永远等不到（标志正是脚本自己要清的）。
+- **超时行为**：等满 `MAX_WAIT`（默认 600 秒）仍未就绪，脚本返回非 0，阻止 HA / pve-guests 启动——宁可 VM 不启，也不能撞未清的 `pause`。修复 Ceph 后重启服务或节点即可恢复。
+- **第②类 VM 启动延迟**：节点级 `startall-onboot-delay` 当前按 180 秒（Web：节点 → System → Options → Start on boot delay，最大 300 秒），数量待补后可调整。
 
 ### 5. 普通 Linux 节点
 
@@ -351,13 +389,19 @@ chmod +x /usr/local/bin/ups-shutdown
 
 ### 6. 来电恢复
 
-在**每个** PVE 节点部署 `post-boot-unset-flags`，建议做成 systemd oneshot 开机自启。脚本内会等待 `ceph -s` 达 HEALTH_OK（最多 5 分钟），然后反序清 6 标志（幂等，多节点重复执行无害），最后启动**本机**的 VM/CT：
+正式流程无须手动干预——部署步骤 4 的两个 drop-in 会在开机时自动调用 `wait-ceph-ready`，等 Ceph 就绪并清完标志后，HA 与 `pve-guests` 才各自拉起属于他们的 VM。第③类（`onboot: 0`）无人触碰，保持停机。
+
+`post-boot-unset-flags` 保留为**手动补跑入口**（例如 drop-in 未生效时临时清标志）：
 
 ```bash
 /usr/local/bin/post-boot-unset-flags
 ```
 
-**前提**：guest 不要设 `onboot=1`（`qm set <vmid> --onboot 0`），否则开机即启动会撞上尚未清除的 `pause`。HA 管理的 guest 由 HA 在集群健康后自行拉起，脚本对已运行实例执行 start 会报错但已忽略，幂等无害。
+它等价于 `wait-ceph-ready`：只等 Ceph + 清标志，**不启动任何 VM/CT**。三类 VM 的 `onboot` 按真实意图设置即可：
+
+- ① HA 管理的 guest：`onboot` 被 HA 忽略，无需特别设置
+- ② 非 HA 且要开机自启：`qm set <vmid> --onboot 1`，配 `startup: order=N,up=M`
+- ③ 非 HA 且开机不启：`qm set <vmid> --onboot 0`，保持默认即可
 
 ## 关键参数
 
@@ -370,6 +414,8 @@ chmod +x /usr/local/bin/ups-shutdown
 | `CEPH_NODES` | 编排脚本顶部 | PVE 节点，**顺序必须是无 MON 节点在前、有 MON 节点最后** |
 | `CEPH_FLAG_NODE` | 编排脚本顶部 | 执行 ceph 命令的节点，应是有 MON 且最后关的那台 |
 | `LINUX_NODES` | 编排脚本顶部 | 普通 Linux 节点，按实际主机名改 |
+| `WAIT_CEPH_TIMEOUT=600` | `pve/wait-ceph-ready` | 等 MON quorum 的最长秒数；超时返回非 0，阻止 HA / pve-guests 拉起 VM |
+| `startall-onboot-delay=180` | 各 PVE 节点 System → Options | 第②类 VM（非 HA + onboot=1）串行启动延迟，最大 300 秒；**数量待补，会变** |
 | `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机不执行 poweroff |
 | `UPS_OUTPUT_OFF=1` | 两个关机脚本顶部 | 1=关完服务器后主动关 UPS 总输出（含网络设备）；0=留给 NMC 低电量策略 |
 | `NMC_IP` / `SNMP_RW_COMMUNITY` | 两个关机脚本顶部 | NMC 管理 IP 与读写 community；只读 community 无法关输出 |
@@ -385,15 +431,19 @@ chmod +x /usr/local/bin/ups-shutdown
 4. 确认 PVE `ha.shutdown_policy=freeze` 已生效。
 5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：顺序是否为 GPU → 普通节点 → 停 VM/CT → `ceph -s` → 设 6 标志 → 逐节点关 PVE（先无 MON）。
 6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，6 个标志（含 pause）已清除；若 pause 未清，VM 启动会卡住。
-7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM **不要**设 `onboot=1`（设 `--onboot 0`），由 `post-boot-unset-flags` 清标志后启动；HA guest 由 HA 拉起。
+7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM 按三类配置核对：①HA guest 交给 HA（忽略 onboot）；②非 HA 要自启设 `onboot: 1`；③非 HA 不启设 `onboot: 0`，脚本绝不误启。
+7a. 每个 PVE 节点确认两个 drop-in 已就位（`systemctl cat pve-ha-lrm.service | grep ExecStartPre`、`systemctl cat pve-guests.service | grep ExecStartPre` 均显示 `wait-ceph-ready`）；`startall-onboot-delay=180` 已设（第②类数量待补后可调整）。
 8. NMC-G2 Web 确认「停电关机」阈值 30% 与「电池恢复后自动开机输出」已配置；`snmpset` 探测 RFC1628 控制组可写。
 9. 实测：拔市电后观察日志出现“已预约 N 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电；恢复市电确认全部自启，PVE 清标志。
 
 ## 已知风险
 
 - **SSH 链路依赖网络**：断电后若交换机先掉电，编排会失败。网关/交换机必须接 UPS。
-- **标志残留**：若某节点关机失败或编排中断，`noout` 等标志会一直留着，来电后需手动 `unset`（`post-boot-unset-flags` 幂等，可重复执行）。**`pause` 未清会导致所有 VM IO 冻结**，开机自启脚本必须可靠。
+- **标志残留**：若某节点关机失败或编排中断，`noout` 等标志会一直留着，来电后需手动 `unset`（`wait-ceph-ready` / `post-boot-unset-flags` 幂等，可重复执行）。**`pause` 未清会导致所有 VM IO 冻结**，开机拦截必须可靠。
 - **pause 时序**：`pause` 只能在 VM/CT 全部停止后设置；若 VM 仍在运行就设，VM 会立即卡死。编排已把「停 VM」放在「设标志」之前，不要手工调整顺序。
+- **HA 抢跑**：HA manager 不感知 Ceph 状态，`shutdown_policy=freeze` 也不管来电启动时机；guest 启动失败后 HA 不重试、不迁移，直接进 error 需人工处理。两个 drop-in 是唯一拦截手段，漏装任一节点都有风险。
+- **Ceph 未就绪时拒绝启 VM**：`wait-ceph-ready` 超时返回非 0 会阻止 HA / pve-guests 启动，VM 保持停机；修复 Ceph 后需重启服务或节点恢复，属有意设计（宁可不启，不可撞 `pause`）。
+- **第②类 VM 数量变化**：`startall-onboot-delay` 当前按 180 秒保守值；数量增加后要相应加大（最大 300 秒），否则后面的 VM 可能被 PVE 判为 skipped 且不再重试。
 - **MON 节点顺序**：必须先关无 MON 节点、最后关有 MON 节点；来电时反过来先开 MON 节点。顺序错了会反复丢 quorum。
 - **总时长比 FSD 长**：逐节点等待会拉长关机过程，务必核算 UPS 续航余量。
 - **主机非 Ceph 成员是硬要求**：若主机也是 Ceph 节点，设标志后它自己会先失去 quorum，编排无法完成。
@@ -554,7 +604,7 @@ sed -i 's/\r$//' /usr/bin/upssched-cmd /usr/local/bin/ups-*
 
 在**各节点**上做（树莓派只是通过 SSH 调用）：
 
-- PVE 节点：`pve/ups-stop-guests`（停 VM/CT）与 `pve/ups-shutdown-pve`（停 OSD/mon + poweroff）**两个脚本**都放到 `/usr/local/bin/`，`chmod +x`；确认 `pvesh set /cluster/options -ha.shutdown_policy freeze`
+- PVE 节点：`pve/ups-stop-guests`（停 VM/CT）、`pve/ups-shutdown-pve`（停 OSD/mon + poweroff）、`pve/wait-ceph-ready`（等 Ceph + 清标志）、`pve/post-boot-unset-flags`（手动补跑入口）**四个脚本**都放到 `/usr/local/bin/`，`chmod +x`；再装两个 systemd drop-in（`ha-lrm-override.conf`、`guests-override.conf`）并 `systemctl daemon-reload`；确认 `pvesh set /cluster/options -ha.shutdown_policy freeze`
 - 普通节点：`secondary/ups-shutdown` → `/usr/local/bin/`，`chmod +x`，编辑里面的服务列表
 - GPU 节点：`secondary/ups-shutdown` → `/usr/local/bin/`，`chmod +x`，无需改服务列表（直接 poweroff）
 
@@ -571,7 +621,7 @@ systemctl status nut-monitor | head
 2. 拔 UPS 市电输入，观察定时器（可 `upsschedctl -l` 查看）
 3. `tail -f /var/log/ups-shutdown.log`，看顺序是否为 GPU → 普通节点 → 停 VM/CT → 验证 ceph → 设 6 标志 → 逐节点关 PVE
 4. 确认日志出现“已预约 10 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电
-5. 恢复市电，确认节点自启回来，在 PVE 上跑 `post-boot-unset-flags` 清标志
+5. 恢复市电，确认节点自启回来，观察 `wait-ceph-ready` 清标志日志，再确认三类 VM 各自按预期（HA 拉起 / onboot=1 自启 / onboot=0 保持停机）
 
 ### A10. 树莓派特有注意事项
 
