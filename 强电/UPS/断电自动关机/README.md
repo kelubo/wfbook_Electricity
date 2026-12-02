@@ -98,25 +98,46 @@ OID 前缀 `.1.3.6.1.2.1.33.1.8` 的含义：`1.3.6.1` 是 ISO 标准树，`.2` 
 
 ```mermaid
 flowchart TD
-    A["市电中断"] --> B{"300 秒后仍无电?"}
-    B -- 来电 --> Z["取消计时，不关机"]
-    B -- 断电 --> C["关 GPU 服务器×3<br/>耗电大头，直接 poweroff"]
-    C --> D["关普通 Linux 节点<br/>逐个等待下线"]
-    D --> E["逐节点停 VM/CT<br/>Ceph 客户端先退场"]
-    E --> F["验证 ceph -s 健康"]
-    F --> G["设 6 个 OSD 标志<br/>含 pause 冻结客户端 IO"]
-    G --> H["逐节点关 PVE<br/>先无 MON 后 MON<br/>停 OSD → mon/MGR → poweroff"]
-    H --> I{"编排期间来电?"}
-    I -- 是 --> Z
-    I -- 否 --> J["调用 schedule_ups_output_off"]
-    subgraph SNMP["SNMP 四次写入（顺序固定）"]
-        J1[".1.0 = 1<br/>shutdownType=output"] --> J2[".3.0 = 0<br/>startupAfterDelay"]
-        J2 --> J3[".5.0 = 1<br/>autoRestart=on"]
-        J3 --> J4[".2.0 = N<br/>触发关输出倒计时"]
+    A["市电中断<br/>UPS 转电池供电，NMC 全程在线"] --> B["NUT 主机 SNMP 轮询到 OB<br/>upssched 启动 300 秒计时"]
+    B --> C{"300 秒内来电?"}
+    C -- 是，恢复OL --> Z["取消计时，不关机<br/>记日志返回，各节点保持运行"]
+    C -- 否，仍OB --> D["触发 ups-orchestrated-shutdown<br/>每个节点关机前复查 ups.status"]
+
+    D --> E["① GPU 服务器 ×3<br/>非 Ceph 客户端，直接 poweroff<br/>耗电大头优先下线"]
+    E --> F["② 普通 Linux 节点 srv1/srv2<br/>逐个优雅关机，等确认下线"]
+    F --> G["③ 逐节点停所有 VM/CT<br/>Ceph 客户端退场，HA freeze"]
+    G --> H["④ 关 QNAP NAS〔脚本待落地〕<br/>VM 已停，SSH /sbin/poweroff<br/>iSCSI 后端须在设标志前退场"]
+    H --> I{"⑤ 验证 ceph -s 健康?"}
+    I -- 异常 --> I1["记警告，仍继续设标志<br/>避免 OSD 掉线触发 PG 重映射"]
+    I -- 健康 --> J
+    I1 --> J
+
+    J["⑥ 设 6 个 Ceph 维护标志<br/>noout / norecover / norebalance<br/>nobackfill / nodown / pause<br/>pause 冻结 IO，必须 VM 全停后"]
+    J --> K["⑦ 逐节点关 PVE<br/>停 OSD → mon/MGR → poweroff<br/>先无 MON 节点，有 MON 最后"]
+    K --> L["⑧ NVR 优雅关机〔脚本待落地〕<br/>本地录像盘安全落盘<br/>型号/固件待确认"]
+    L --> M["⑨ SNMP 预约关 UPS 总输出"]
+
+    subgraph SNMP["SNMP 四次写入（顺序固定，失败只记警告）"]
+        M1[".1.0 = 1<br/>shutdownType=output"] --> M2[".3.0 = 0<br/>startupAfterDelay"]
+        M2 --> M3[".5.0 = 1<br/>autoRestart=on"]
+        M3 --> M4[".2.0 = N<br/>触发关输出倒计时"]
     end
-    J --> J1
-    J4 --> K["主机收尾<br/>x86 自关 / 树莓派保持运行"]
-    K --> L["N 秒后 UPS 关输出<br/>电池停止放电"]
+    M --> M1
+
+    M4 --> N{"主机类型"}
+    N -- x86 --> N1["HOST_SHUTDOWN=1<br/>主机 poweroff，DELAY=180"]
+    N -- 树莓派 --> N2["HOST_SHUTDOWN=0<br/>保持运行，DELAY=10"]
+    N1 --> O
+    N2 --> O
+
+    O["T+N 秒 UPS 关总输出<br/>网络设备/NAS/NVR/树莓派同断<br/>电池停止放电"]
+    O --> P{"SNMP 写入失败?"}
+    P -- 是 --> Q["退回 NMC 30% 低电量兜底关输出"]
+    P -- 否 --> R["等待来电自动恢复"]
+    Q --> R
+
+    E -. 编排期间来电则中止 .-> Z
+    K -. 逐节点复查OL .-> Z
 ```
 
 时序硬约束：SNMP 写入必须发生在**主机自关之前、所有服务器关机之后**。主机一 `poweroff` 就发不出 SNMP；提前关输出则会切断 SSH 链路，编排跑不完。编排中途若市电恢复，每个节点关机前都会复查 `ups.status`，发现 OL 立即中止后续关机。
@@ -126,19 +147,23 @@ flowchart TD
 ```mermaid
 flowchart TD
     A["市电恢复"] --> B["UPS 转回在线<br/>NMC 全程在线未掉电"]
-    B --> C["NMC 自动开输出<br/>预约开机 + autoRestart"]
-    C --> D["网络设备先起<br/>交换机、网关就绪，管理通路恢复"]
-    D --> E["服务器硬件上电<br/>GPU/普通节点 BIOS AC Recovery<br/>PVE 先开有 MON 的节点"]
-    E --> F["Ceph 服务全部就绪<br/>MON/OSD/mgr 起来，验证 ceph -s"]
-    F --> G["wait-ceph-ready 反序清 6 标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout"]
-    G --> G2["尽力等待 iSCSI 就绪（软等待）<br/>端口 3260 → iscsiadm session<br/>→ pvesm status active<br/>超时只警告、不阻止启动"]
-    G2 --> H{"按 VM 配置分三条路径"}
-    H --> H1["① HA 管理<br/>pve-ha-lrm 延迟启动后<br/>由 HA 拉起<br/>onboot 设置被忽略"]
-    H --> H2["② 非 HA + onboot=1<br/>pve-guests 延迟启动后<br/>按启动顺序+延迟拉起"]
-    H --> H3["③ 非 HA + onboot=0<br/>无服务触碰<br/>保持停机"]
-    H1 --> I["集群恢复 HEALTH_OK"]
-    H2 --> I
-    H3 --> I
+    B --> C["NMC 自动开输出<br/>startupAfterDelay=0 + autoRestart=1"]
+    C --> D["网络设备先起<br/>交换机/路由器/AC/AP/防火墙<br/>管理通路恢复"]
+    D --> E["服务器硬件上电<br/>GPU/普通节点 BIOS AC Recovery<br/>PVE 有 MON 节点优先"]
+    E --> F["Ceph 服务就绪<br/>MON quorum 成立，OSD/mgr 起来<br/>wait-ceph-ready 硬等 ceph -s"]
+    F --> G{"600 秒内 Ceph 就绪?"}
+    G -- 否 --> G1["阻止 HA / pve-guests 启动<br/>宁可 VM 不启，不能撞 pause"]
+    G -- 是 --> H["反序清 6 个标志<br/>pause → nodown → nobackfill<br/>→ norebalance → norecover → noout<br/>pause 最先清，解除客户端 IO 冻结"]
+    H --> I["iSCSI 软等待（120 秒）<br/>3260 端口 → iscsiadm session<br/>→ pvesm status active<br/>超时只警告、照样放行 VM"]
+    I --> J{"按 VM 配置分三条路径"}
+    J --> J1["① HA 管理<br/>pve-ha-lrm 挂 ExecStartPre 延迟<br/>HA 拉起，忽略 onboot/boot order"]
+    J --> J2["② 非 HA + onboot=1<br/>pve-guests 挂 ExecStartPre 延迟<br/>startup order 串行，delay=180"]
+    J --> J3["③ 非 HA + onboot=0<br/>无服务触碰，保持停机"]
+    J1 --> K["集群恢复 HEALTH_OK"]
+    J2 --> K
+    J3 --> K
+    K --> L["QNAP NAS 随供电自启<br/>iscsid 自动重连 iSCSI LUN"]
+    L --> M["全程无需人工介入<br/>树莓派随输出恢复自动上电"]
 ```
 
 开机顺序的三个硬约束（与关机侧严格对称）：
@@ -240,7 +265,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 > **2026-12-02 修正**：早期版本把「设 Ceph 标志」放在关 VM 之前，且缺 `pause` 标志，顺序是错的。现按 Proxmox 官方文档 `pveceph.adoc` 的「Shutdown PVE + Ceph HCI cluster」章节重排。核心原则：**Ceph 是服务方，VM 是客户方——客户先退场，服务方才能收摊。**
 
 ```
-断电 300 秒仍未来电
+断电 300 秒仍未来电（期间来电则取消计时，全部保持运行）
   ↓
 ① 关 GPU 服务器 ×3（耗电大头优先，非 Ceph 客户端，直接 poweroff）
   ↓
@@ -248,18 +273,26 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
   ↓
 ③ 逐节点停所有 VM / CT（Ceph 客户端退场，PVE 节点与 Ceph 仍在线）
   ↓
-④ 验证 ceph -s 健康（客户端已停，服务仍正常）
+④ 关 QNAP NAS（VM 已停，SSH /sbin/poweroff；iSCSI 后端须在设标志前退场）
   ↓
-⑤ 设 6 个 Ceph 维护标志：
+⑤ 验证 ceph -s 健康（客户端已停，服务仍正常）
+  ↓
+⑥ 设 6 个 Ceph 维护标志：
    noout / norecover / norebalance / nobackfill / nodown / pause
   ↓
-⑥ 逐节点关 PVE：每节点 停OSD → 停mon/MGR → poweroff
+⑦ 逐节点关 PVE：每节点 停OSD → 停mon/MGR → poweroff
    顺序：先关无 MON 节点，有 MON 节点最后；等 ping 不通再处理下一台
   ↓
-⑦ 预约关闭 UPS 总输出（网络设备、树莓派一并断电，来电自动恢复）
+⑧ NVR 优雅关机（录像盘落盘；型号/固件待确认）
   ↓
-⑧ 主机自己最后关机（x86）／不执行 poweroff（树莓派）
+⑨ SNMP 预约关闭 UPS 总输出（网络设备、树莓派一并断电，来电自动恢复）
+  ↓
+⑩ 主机自己最后关机（x86）／不执行 poweroff（树莓派）
 ```
+
+每一步关机前都复查 `ups.status`：编排期间若市电恢复（OL），立即中止后续关机，避免白关。SNMP 写入失败只记警告、不回滚已完成的关机，由 NMC 30% 低电量策略兜底关输出。
+
+**脚本实现状态（与流程图对照）**：当前 `primary/ups-orchestrated-shutdown` 已实现 8 步，对应上图的 ①②③⑤⑥⑦（GPU、Linux、VM/CT、验证、设标志、关 PVE）+ 预约关输出 + 主机收尾。**④ NAS 关机与 ⑧ NVR 关机尚未写进脚本**——两者依赖待确认信息（NAS 的 SSH/免密与供电、NVR 的品牌型号与固件接口），已在设备清单列为待办，信息补齐后插入脚本的对应位置。当前若直接部署，NAS 与 NVR 不受编排控制：NAS 的 LUN 在 VM 停后自然闲置、随总输出断电（数据已落盘的低风险场景），但 NVR 被硬断电有损坏录像盘文件系统的风险，**在 NVR 脚本落地前建议不要依赖全自动流程**。
 
 **为什么 `pause` 必须最后设**：`pause` 会冻结 Ceph 的所有客户端 IO。如果 VM 还在跑就设它，VM 的读写会直接卡死。所以必须先把 VM/CT 全停、再验证 `ceph -s` 健康、最后才设标志。
 
