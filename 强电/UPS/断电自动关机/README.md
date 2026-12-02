@@ -105,14 +105,17 @@ flowchart TD
     C -- 是，恢复OL --> Z["取消计时，不关机<br/>各节点保持运行"]
     C -- 否，仍OB --> D["触发 ups-orchestrated-shutdown"]
 
-    subgraph PARA1["可回滚区 · ①② 并发（非 Ceph 客户端）"]
+    subgraph PARA1["可回滚区 · ①②③ 并发（非 Ceph 客户端）"]
         E1["① GPU 服务器 ×3<br/>三台同时 poweroff"]
         E2["② 普通 Linux 节点<br/>各节点同时 poweroff"]
+        E3["③ 隔离内网 PVE〔iDRAC〕<br/>chassis power soft 软关宿主机<br/>PVE 自停 VM，等 power status=off"]
     end
     D --> E1
     D --> E2
+    D --> E3
     E1 --> CP{"不可逆提交点<br/>开始停 VM 前复查 ups.status"}
     E2 --> CP
+    E3 --> CP
     CP -- 已恢复OL --> Z
     CP -- 仍OB --> COMMIT["提交 · 进入不可回滚区<br/>此后即使来电也不中止"]
 
@@ -158,7 +161,7 @@ flowchart TD
 
 | 阶段 | 已发生的状态变更 | 来电后的正确处理 |
 |---|---|---|
-| **提交点之前**（计时中 / 关 GPU / 关 Linux 节点） | 只有非 Ceph 节点被关；Ceph 未动、VM 未停、标志未设 | **中止编排**。已关节点靠带外管理（iDRAC/IPMI）主动开机恢复——此时 UPS 输出未断，AC Recovery 不会触发；VM/Ceph 从未被触碰，状态天然一致，无需补偿 |
+| **提交点之前**（计时中 / 关 GPU / 关 Linux 节点 / 关隔离内网 PVE） | 只有非 Ceph 节点被关；Ceph 未动、主集群 VM 未停、标志未设 | **中止编排**。已关节点靠带外管理（iDRAC/IPMI）主动开机恢复——此时 UPS 输出未断，AC Recovery 不会触发；主集群 VM/Ceph 从未被触碰，状态天然一致，无需补偿（隔离内网 PVE 的 VM 由 PVE 自身软关处理，若软关中途恢复则 PVE 与 VM 一并保持原状） |
 | **提交点之后**（停 VM → 设标志 → 关 PVE → …） | VM 已停、标志已设、PVE 节点陆续关机 | **不中止，坚持关到底**。让流程走到终点（UPS 总输出关闭或主机收尾），来电后所有节点重新上电，开机链路 `wait-ceph-ready` 清标志、HA/`onboot` 各自恢复 VM，靠**全关全开**回到一致状态 |
 
 为什么提交点后不能"就地刹车"：
@@ -175,7 +178,7 @@ flowchart TD
 
 | 步骤 | 并发性 | 依据 |
 |---|---|---|
-| ① GPU ×3、② 普通 Linux 节点 | **可并发**（①②之间也并发） | 都是非 Ceph 客户端，彼此无依赖，关早关晚不影响 Ceph 与 VM |
+| ① GPU ×3、② 普通 Linux 节点、③ 隔离内网 PVE | **可并发**（三者之间也并发） | 都是非 Ceph 客户端，彼此无依赖，关早关晚不影响 Ceph 与 VM。③ 走 iDRAC `power soft` 软关宿主机→PVE 自停 VM→等 `power status=off`，耗时比 ①② 直接 poweroff 长，须等 iDRAC 确认 off 再进下一批 |
 | ③ 各 PVE 节点停 VM/CT | **节点间可并发**；**节点内 VM 有顺序**（先程序后数据库，见下） | 各节点停各自的 VM 互不干扰；但被停 VM 之间可能有业务依赖 |
 | ④⑤ 验证 + 设 6 标志 | **串行，且必须在所有 VM 停完之后** | 官方要求客户端全退场才能设 `pause`；验证与设标志同一节点，顺序固定 |
 | ⑦ 逐节点关 PVE | **必须串行，先无 MON 后有 MON** | 并发关会瞬间丢 quorum 并触发 OSD 重映射——这正是本方案放弃 FSD 群发的初衷 |
@@ -194,6 +197,10 @@ flowchart TD
     E0 -- "是，有 AC 跳变" --> E1["硬件上电：BIOS AC Recovery 自启<br/>PVE 有 MON 节点优先"]
     E0 -- "否，输出未断" --> E2["硬件上电：主控发 chassis power on<br/>iDRAC/IPMI 逐个确认开机"]
     D --> N0["QNAP NAS 与服务器硬件同批上电<br/>随 UPS 输出恢复即加电，QTS 自行引导<br/>不进 SSH 编排，无需等待指令"]
+    E1 --> N1["隔离内网 PVE 同批上电<br/>AC Recovery 或 iDRAC power on<br/>无 Ceph / 无 iSCSI，不进主集群等待"]
+    E2 --> N1
+    N1 --> N2["PVE 自举后 VM 靠 onboot 自启<br/>编排不主动拉起，独立于主集群"]
+    N2 --> M
     E1 --> F["Ceph 服务就绪<br/>MON quorum 成立，OSD/mgr 起来<br/>wait-ceph-ready 硬等 ceph -s"]
     E2 --> F
     F --> G{"600 秒内 Ceph 就绪?"}
