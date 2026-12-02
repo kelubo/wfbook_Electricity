@@ -30,22 +30,24 @@ FSD（Forced Shutdown）是 NUT 的广播式强制关机：主机 `upsmon -c fsd
 
 ## 断电终态与电池保护
 
-关机流程跑完后，理想终态是**只剩树莓派（NUT 主机）和网络设备（交换机、网关）持续运行**，其余节点全部安全关机。来电后网络设备先起、节点靠 BIOS AC Recovery 自启、树莓派一直在线（或电池耗尽真断电后重新上电自启）。
+关机流程跑完后，理想终态是**所有服务器已安全关机，随即由编排主动关闭 UPS 总输出**——网络设备、树莓派、服务器同时断电，电池立即停止放电。来电后 NMC 自动恢复输出，所有设备一起上电：节点靠 BIOS AC Recovery 自启、VM 靠 `onboot=1` 自启、PVE 执行 `post-boot-unset-flags` 清 Ceph 标志。
 
-但这个终态带来一个容易被忽略的问题：**轻载放电最伤电池**。只剩几十瓦负载时电池电压下降慢，UPS 的低压硬保护来得更晚，反而放得更深。放电分三阶段：
+为什么不逐个关网络设备：绝大多数交换机没有关机命令（华为等厂商明确答复 CLI 只能 `reboot`），“关网络设备”实际就是切电源；而一旦切断交换机，树莓派就失去通往 NMC 的网络路径，既读不到 UPS 状态，也发不出来电后的恢复指令。所以让 UPS 关总输出是最干净的做法——**所有设备同进同退，没有控制回路的死结**。
+
+放电分三阶段：
 
 | 阶段 | 负载 | 电量 | 保护机制 |
 |---|---|---|---|
 | ① 满载放电 | 全部节点在线 | 100% → 约 90% | NUT 计时 300 秒后启动关机 |
-| ② 轻载放电 | 只剩主机+网络设备 | 缓慢降到 30% | **NMC 低电量关输出**（主动） |
-| ③ 停止放电 | UPS 输出关闭 | 保留约 30% | 硬保护：单节 10.5V（最后防线，已伤电池，不依赖） |
+| ② 短暂轻载 | 节点已关，等待关输出 | 剩余 60%～90% | 编排末尾按延时关输出（10 / 180 秒） |
+| ③ 停止放电 | UPS 输出关闭 | 保持当前电量 | 电池停止放电；30% 阈值退化为兜底 |
 
 **三层保护，互不冲突**：
 
 | 层次 | 机制 | 触发点 | 作用 |
 |---|---|---|---|
-| 第一层 | NUT upssched | 断电 300 秒 | 关服务器，保数据 |
-| 第二层 | NMC 低电量关输出 | 电池 30% | 关 UPS 输出，保电池 |
+| 第一层 | NUT upssched + RFC1628 关输出 | 断电 300 秒 | 关服务器，随后主动关 UPS 输出，保数据并保电池 |
+| 第二层 | NMC 低电量关输出 | 电池 30% | 编排失败时的兜底，避免深度放电 |
 | 最后防线 | UPS 硬电压保护 | 单节 10.5V | 防止过放到底（此时已伤电池） |
 
 ### NMC-G2 低电量关输出设置（Web 界面）
@@ -60,6 +62,33 @@ NMC-G2 手册 2.5.3「停电关机」、2.4.3「关机排程」提供此功能�
 > 也可按"剩余放电时间"或"放电时长"设条件（如后备 10 小时、放到 9 小时关输出），原理相同：提前切断负载，让电池保留适当电量，不让电压降到 10.8V 以下。
 
 > 注意：NMC-G2 自带 CR1220 纽扣电池保存时间，掉电后时钟不丢；这比树莓派的情况好——树莓派无板载 RTC，长时间断电后来电时间会短暂不准，依赖 NTP 校正（见主机选型一节）。
+
+### 编排末尾主动关 UPS 输出（含网络设备）
+
+RFC1628 标准 MIB 的 `upsControl` 组提供“关输出 + 预约开机”能力，NMC-G2 支持标准 MIB；脚本已内置此逻辑（`UPS_OUTPUT_OFF=1` 默认开启）。四个写对象：
+
+| OID（前缀 `.1.3.6.1.2.1.33.1.8.`） | 对象 | 脚本设值 | 作用 |
+|---|---|---|---|
+| `.1.0` | `upsShutdownType` | `1`（output） | 只关输出，UPS 系统与 NMC 保持在线 |
+| `.3.0` | `upsStartupAfterDelay` | `0` | 预约开机；标准规定市电故障期间到期时须等来电才启动 |
+| `.5.0` | `upsAutoRestart` | `1`（on） | 因断电或电池耗尽关机后自动重启 |
+| `.2.0` | `upsShutdownAfterDelay` | `UPS_OUTPUT_DELAY` | 最后一步触发倒计时；设 `-1` 可取消 |
+
+**顺序不可乱**：先把“关完以后怎么开”安排好，最后一步才写 `upsShutdownAfterDelay`。顺序反了，UPS 一断电，后续 SNMP 命令就发不出去了。脚本实际分四次 `snmpset` 调用，任一步失败只记警告，不影响前面已完成的服务器关机。
+
+部署前先探测 NMC-G2 是否开放了写对象（只读 community 无权写）：
+
+```bash
+snmpset -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.1.0 i 1
+snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
+```
+
+第一条设 `upsShutdownType=output` 是安全的（仅定义后续动作类型，不触发关机）。若报 `noSuchObject` 或权限错误，说明未实现 RFC1628 控制组，把脚本的 `UPS_OUTPUT_OFF` 改为 `0`，退回用 NMC Web 的「关机排程」设“UPS 关闭 + 来电恢复输出”。RW community 仅限内网使用，不要用 `public` / `private` 这类默认值。
+
+**来电自启链路**：市电恢复 → NMC 的 `upsAutoRestart` 自动开输出 → 网络设备、树莓派、服务器几乎同时上电 → 服务器 BIOS AC Recovery、VM `onboot=1` → PVE 执行 `post-boot-unset-flags` 清标志。全程无需人工介入，也不存在“树莓派先醒但网络不通”的窗口。
+
+- **树莓派**：`UPS_OUTPUT_DELAY=10`，编排结束后 10 秒断电，来电自动启动；`HOST_SHUTDOWN=0` 表示不主动执行 `poweroff`，与“被 UPS 断电后自动上电”不矛盾。
+- **x86 主机**：`HOST_SHUTDOWN=1` 时必须把 `UPS_OUTPUT_DELAY` 改为 `180`（大于主机 poweroff 耗时），否则主机还没关完就被硬断电。
 
 ### 机房系统盘点框架
 
@@ -88,9 +117,9 @@ NMC-G2 手册 2.5.3「停电关机」、2.4.3「关机排程」提供此功能�
 
 **树莓派配置方法**：把 `ups-orchestrated-shutdown` 和 `ups-emergency-shutdown` 顶部的 `HOST_SHUTDOWN` 改为 `0`，编排/紧急脚本执行完所有节点关机后，主机不再自行 `poweroff`，而是保持运行等待来电。
 
-为什么这样更可靠：树莓派功耗极低，不关机没有实际负担；若市电长时间不来导致电池耗尽，5V 会**真正断电**，来电恢复供电相当于重新插电，树莓派会自动启动——反而避开了 `poweroff` 后不自启的坑。
+为什么这样更可靠：树莓派不执行 `poweroff`，避开了“关机后不自启”的坑；编排末尾由 NMC 关掉 UPS 输出，5V 真正断电，来电恢复供电相当于重新插电，树莓派自动启动。功耗极低，全程在线到最后一刻也没有实际负担。
 
-注意这里有两层兜底：正常情况下 NMC-G2 会在电池 30% 时主动关闭 UPS 输出（保护电池，见「断电终态与电池保护」）；只有市电长时间不来、连这一层也走完时才会真正耗尽——那属于供电系统容量规划问题，不是软件能解决的。
+注意三层关系（见「断电终态与电池保护」）：正常情况下编排在关完服务器后主动关 UPS 输出，电池保留大部分电量；若编排失败，NMC 低电量策略（30%）兜底；只有这两层都失效才会真正耗尽——那属于供电系统容量规划问题，不是软件能解决的。
 
 树莓派其余部署要点：
 
@@ -113,7 +142,9 @@ NMC-G2 手册 2.5.3「停电关机」、2.4.3「关机排程」提供此功能�
 ③ 逐节点关 PVE：每节点 停VM → 停OSD → 停mon/MGR → poweroff
    等该节点 ping 不通，再处理下一台
   ↓
-④ 主机自己最后关机
+④ 预约关闭 UPS 总输出（网络设备、树莓派一并断电，来电自动恢复）
+  ↓
+⑤ 主机自己最后关机（x86）／不执行 poweroff（树莓派）
 ```
 
 3 节点 Ceph 关掉第 1 台后剩 2 个 mon（quorum 成立），关掉第 2 台后只剩 1 个（quorum 丢失）。**所有需要 quorum 的操作必须在还剩 2 个 mon 时完成**——这是步骤 ① 放在最前面的原因。
@@ -150,10 +181,11 @@ NMC-G2 手册 2.5.3「停电关机」、2.4.3「关机排程」提供此功能�
 
 ### 1. NMC-G2 侧
 
-1. 登录 Web 界面，确认 SNMP 已启用、community 改为强 community。
-2. 配置「停电关机」策略：低于电池容量 **30%** 时执行「UPS 关闭」（保护电池，详见「断电终态与电池保护」一节）。
-3. 确认「电池恢复后自动开机输出」已开启——UPS 关输出后来电必须自动恢复，否则树莓派和网络设备无法自启。
-4. 记录 NMC-G2 的 IP（填入 `primary/ups.conf` 的 `port`）。
+1. 登录 Web 界面，确认 SNMP 已启用、community 改为强 community；另建一个 **RW community** 供 `snmpset` 关输出使用（不要用 `public` / `private`）。
+2. 配置「停电关机」策略：低于电池容量 **30%** 时执行「UPS 关闭」，作为编排失败时的兜底（详见「断电终态与电池保护」）。
+3. 确认「电池恢复后自动开机输出」已开启——UPS 关输出后来电必须自动恢复。
+4. 探测 RFC1628 控制组是否可写：`snmpset -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.1.0 i 1`；若失败，把脚本的 `UPS_OUTPUT_OFF` 改为 `0`，改用 Web「关机排程」。
+5. 记录 NMC-G2 的 IP（填入 `primary/ups.conf` 的 `port` 和两个脚本的 `NMC_IP`）。
 
 ### 2. SSH 免密
 
@@ -177,7 +209,7 @@ chmod +x /usr/bin/upssched-cmd /usr/local/bin/ups-orchestrated-shutdown \
 systemctl restart nut-server nut-client
 ```
 
-按实际节点名修改 `ups-orchestrated-shutdown` 顶部的 `CEPH_FLAG_NODE`、`CEPH_NODES`、`LINUX_NODES`。
+按实际节点名修改 `ups-orchestrated-shutdown` 顶部的 `CEPH_FLAG_NODE`、`CEPH_NODES`、`LINUX_NODES`；填好 `NMC_IP`、`SNMP_RW_COMMUNITY`。主机需装 `snmp` 包提供 `snmpset`（`apt install -y snmp`）。x86 主机把 `UPS_OUTPUT_DELAY` 改为 180。
 
 `upsmon.conf` 关键行：
 
@@ -229,8 +261,11 @@ chmod +x /usr/local/bin/ups-shutdown
 | `emergency 30` | `upssched.conf` | 电池低电量兜底，一般 30 秒够 |
 | `WAIT_ROUNDS=24` × `WAIT_INTERVAL=5` | 编排脚本 | 单节点最长等待 120 秒。VM 多时可加大，但会拉长总时长 |
 | `CEPH_NODES` / `LINUX_NODES` | 编排脚本顶部 | 按实际主机名改 |
-| `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机保持运行 |
-| 电池容量阈值 30% | NMC-G2「停电关机」 | 低于此值关 UPS 输出，避免轻载深度放电伤电池 |
+| `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机不执行 poweroff |
+| `UPS_OUTPUT_OFF=1` | 两个关机脚本顶部 | 1=关完服务器后主动关 UPS 总输出（含网络设备）；0=留给 NMC 低电量策略 |
+| `NMC_IP` / `SNMP_RW_COMMUNITY` | 两个关机脚本顶部 | NMC 管理 IP 与读写 community；只读 community 无法关输出 |
+| `UPS_OUTPUT_DELAY=10/30` | 编排/紧急脚本顶部 | 关输出延时。树莓派 10 秒；**x86 主机改 180**（大于 poweroff 耗时）；紧急路径 30 秒 |
+| 电池容量阈值 30% | NMC-G2「停电关机」 | 编排失败时的兜底，低于此值关 UPS 输出，避免深度放电 |
 | UPS 关输出延迟 120 秒 | NMC-G2「停电关机」 | 阈值触发到真正关输出的缓冲，默认 120 秒 |
 
 ## 验证清单
@@ -242,7 +277,8 @@ chmod +x /usr/local/bin/ups-shutdown
 5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：标志是否设置成功、节点是否按序下线。
 6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，标志已清除。
 7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM 设 `qm set <vmid> --onboot 1`。
-8. 在 NMC-G2 Web 确认「停电关机」阈值 30% 与「电池恢复后自动开机输出」已配置；若条件允许，做一次电池放电测试验证关输出与恢复。
+8. NMC-G2 Web 确认「停电关机」阈值 30% 与「电池恢复后自动开机输出」已配置；`snmpset` 探测 RFC1628 控制组可写。
+9. 实测：拔市电后观察日志出现“已预约 N 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电；恢复市电确认全部自启，PVE 清标志。
 
 ## 已知风险
 
@@ -250,6 +286,10 @@ chmod +x /usr/local/bin/ups-shutdown
 - **标志残留**：若某节点关机失败或编排中断，`noout` 等标志会一直留着，来电后需手动 `unset`（`post-boot-unset-flags` 幂等，可重复执行）。
 - **总时长比 FSD 长**：逐节点等待会拉长关机过程，务必核算 UPS 续航余量。
 - **主机非 Ceph 成员是硬要求**：若主机也是 Ceph 节点，设标志后它自己会先失去 quorum，编排无法完成。
+- **RW community 安全**：`snmpset` 需要读写 community，仅限内网，勿用默认值；NMC 管理口不应暴露到公网。
+- **x86 主机关输出延时**：`UPS_OUTPUT_DELAY` 必须大于主机 poweroff 耗时，否则主机会在关机中途被硬断电。
+- **RFC1628 控制组兼容性**：若 NMC-G2 不支持写对象，主动关输出会失败（日志有警告），退回 Web 关机排程 + 低电量兜底。
+- **延时窗口内来电**：`upsShutdownAfterDelay` 倒计时期间若市电恢复，NMC 未必取消倒计时；最坏情况是输出短暂关闭后由 `upsStartupAfterDelay` 立即恢复，设备重启一次但无害。若要主动取消：`snmpset -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.2.0 i -1`。
 
 ---
 
@@ -283,10 +323,10 @@ static domain_name_servers=192.168.1.1
 
 ```bash
 apt update && apt upgrade -y
-apt install -y nut nut-server nut-client
+apt install -y nut nut-server nut-client snmp
 ```
 
-`snmp-ups` 驱动包含在 `nut-server` 里，不用装 `snmpd`（只是 SNMP 客户端）。验证驱动存在：
+`snmp-ups` 驱动包含在 `nut-server` 里，不用装 `snmpd` 守护进程（只是 SNMP 客户端）；但要装 `snmp` 包提供 `snmpset` 命令行工具，供编排末尾关 UPS 输出用。验证驱动存在：
 
 ```bash
 dpkg -L nut-server | grep snmp-ups
@@ -384,6 +424,10 @@ HOST_SHUTDOWN=0                       # 原来是 1，树莓派必须改 0
 CEPH_FLAG_NODE="pve1"
 CEPH_NODES="pve1 pve2 pve3"
 LINUX_NODES="srv1 srv2"
+NMC_IP="192.168.1.20"                 # NMC-G2 管理 IP
+SNMP_RW_COMMUNITY="<RW社区>"          # 读写 community
+UPS_OUTPUT_OFF=1                      # 保持 1：编排末尾主动关 UPS 输出
+UPS_OUTPUT_DELAY=10                   # 树莓派 10 秒即可
 ```
 
 节点名按实际改。CRLF 转换：
@@ -413,7 +457,8 @@ systemctl status nut-monitor | head
 1. `upsc c10ks@localhost ups.status` → `OL`
 2. 拔 UPS 市电输入，观察定时器（可 `upsschedctl -l` 查看）
 3. `tail -f /var/log/ups-shutdown.log`，看标志是否设置、节点是否按序下线
-4. 恢复市电，确认节点自启回来，在 PVE 上跑 `post-boot-unset-flags` 清标志
+4. 确认日志出现“已预约 10 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电
+5. 恢复市电，确认节点自启回来，在 PVE 上跑 `post-boot-unset-flags` 清标志
 
 ### A10. 树莓派特有注意事项
 

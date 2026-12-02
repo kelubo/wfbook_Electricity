@@ -9,9 +9,26 @@ LOG=/var/log/ups-shutdown.log
 CEPH_NODES="pve1 pve2 pve3"
 LINUX_NODES="srv1 srv2"
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no"
-HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机保持运行
+HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机不执行 poweroff
+UPS_OUTPUT_OFF=1                      # 1=紧急关机后主动关 UPS 总输出；0=留给 NMC 低电量策略
+NMC_IP="<NMC_IP>"                     # NMC-G2 管理 IP，与 ups.conf 的 port 一致
+SNMP_RW_COMMUNITY="<RW社区>"          # SNMPv2c 读写 community
+UPS_OUTPUT_DELAY=30                   # 紧急路径延时短一些，节点快速 poweroff 后即关输出
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+schedule_ups_output_off(){
+  local base=".1.3.6.1.2.1.33.1.8"
+  if ! command -v snmpset >/dev/null 2>&1; then
+    log "  snmpset 不存在，跳过主动关输出"
+    return 1
+  fi
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.1.0" i 1 >> "$LOG" 2>&1 || { log "  警告：设 upsShutdownType=output 失败"; return 1; }
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.3.0" i 0 >> "$LOG" 2>&1 || { log "  警告：设 upsStartupAfterDelay=0 失败"; return 1; }
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.5.0" i 1 >> "$LOG" 2>&1 || { log "  警告：设 upsAutoRestart=on 失败"; return 1; }
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.2.0" i "$1" >> "$LOG" 2>&1 || { log "  警告：触发 upsShutdownAfterDelay 失败"; return 1; }
+  log "  已预约 $1 秒后关闭 UPS 输出（来电后由 NMC 自动恢复输出）"
+}
 
 log "===== 电池低电量，紧急关机 ====="
 
@@ -26,9 +43,14 @@ for n in $CEPH_NODES; do
   $SSH "root@$n" 'systemctl poweroff' >> "$LOG" 2>&1 || log "  警告：$n 紧急关机失败"
 done
 
+if [ "$UPS_OUTPUT_OFF" -eq 1 ]; then
+  log "  预约 $UPS_OUTPUT_DELAY 秒后关闭 UPS 总输出"
+  schedule_ups_output_off "$UPS_OUTPUT_DELAY"
+fi
+
 if [ "$HOST_SHUTDOWN" -eq 1 ]; then
   log "  主机紧急关机"
   systemctl poweroff
 else
-  log "  HOST_SHUTDOWN=0，主机保持运行（等待来电或电池耗尽自然断电）"
+  log "  HOST_SHUTDOWN=0，主机不执行 poweroff（UPS 输出关闭后自然断电，来电自启）"
 fi

@@ -13,9 +13,28 @@ LINUX_NODES="srv1 srv2"               # 按实际主机名修改
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no"
 WAIT_ROUNDS=24                        # 等待单节点下线的轮数
 WAIT_INTERVAL=5                       # 每轮间隔秒数，最长 24*5=120 秒
-HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机保持运行
+HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机不执行 poweroff
+UPS_OUTPUT_OFF=1                      # 1=编排结束主动关 UPS 总输出（含网络设备，最护电池）；0=留给 NMC 低电量策略
+NMC_IP="<NMC_IP>"                     # NMC-G2 管理 IP，与 ups.conf 的 port 一致
+SNMP_RW_COMMUNITY="<RW社区>"          # SNMPv2c 读写 community（只读 community 无权关输出）
+UPS_OUTPUT_DELAY=10                   # 关输出延时秒数；x86 主机改为 180，留足主机 poweroff 时间
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+# 通过 RFC1628 标准 MIB 预约关 UPS 输出；来电后由 NMC 自动恢复
+# 顺序不可乱：先设好「关机后的行为」，最后一步才触发倒计时
+schedule_ups_output_off(){
+  local base=".1.3.6.1.2.1.33.1.8"
+  if ! command -v snmpset >/dev/null 2>&1; then
+    log "  snmpset 不存在，跳过主动关输出（依赖 NMC 低电量策略兜底）"
+    return 1
+  fi
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.1.0" i 1 >> "$LOG" 2>&1 || { log "  警告：设 upsShutdownType=output 失败"; return 1; }
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.3.0" i 0 >> "$LOG" 2>&1 || { log "  警告：设 upsStartupAfterDelay=0 失败"; return 1; }
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.5.0" i 1 >> "$LOG" 2>&1 || { log "  警告：设 upsAutoRestart=on 失败"; return 1; }
+  snmpset -v2c -c "$SNMP_RW_COMMUNITY" "$NMC_IP" "$base.2.0" i "$1" >> "$LOG" 2>&1 || { log "  警告：触发 upsShutdownAfterDelay 失败"; return 1; }
+  log "  已预约 $1 秒后关闭 UPS 输出（来电后由 NMC 自动恢复输出）"
+}
 
 # 检查市电是否恢复；返回 0 表示已恢复
 power_restored(){
@@ -88,10 +107,20 @@ for n in $CEPH_NODES; do
   fi
 done
 
-# ---------- 步骤 4：主机自己最后关机（树莓派可跳过）----------
+# ---------- 步骤 4：预约关 UPS 总输出（必须在主机自关之前）----------
+if [ "$UPS_OUTPUT_OFF" -ne 1 ]; then
+  log "步骤 4/5：UPS_OUTPUT_OFF=0，跳过主动关输出（依赖 NMC 低电量策略）"
+elif power_restored; then
+  log "步骤 4/5：市电已恢复，跳过关输出"
+else
+  log "步骤 4/5：预约关闭 UPS 总输出（网络设备随之断电，来电自动恢复）"
+  schedule_ups_output_off "$UPS_OUTPUT_DELAY"
+fi
+
+# ---------- 步骤 5：主机自己最后关机（树莓派不执行 poweroff）----------
 if [ "$HOST_SHUTDOWN" -eq 1 ]; then
-  log "步骤 4/4：主机最后关机"
+  log "步骤 5/5：主机最后关机"
   /usr/local/bin/ups-shutdown >> "$LOG" 2>&1
 else
-  log "步骤 4/4：HOST_SHUTDOWN=0，主机保持运行（等待来电或电池耗尽自然断电）"
+  log "步骤 5/5：HOST_SHUTDOWN=0，主机不执行 poweroff（UPS 输出关闭后自然断电，来电自启）"
 fi
