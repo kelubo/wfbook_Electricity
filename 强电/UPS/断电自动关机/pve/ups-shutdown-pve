@@ -1,18 +1,34 @@
-#!/bin/sh
-# PVE 节点收到 FSD 后执行的关机脚本
-# 各节点错峰：node1 改 DELAY=0，node2 改 DELAY=30，node3 改 DELAY=60（秒）
-# 目的：避免全集群同时断电导致 Ceph 同时失去 quorum 被 fencing
+#!/bin/bash
+# PVE 节点有序关机：停 VM/CT → 停 OSD → 停 mon/MGR → poweroff
+# 部署到各 PVE 节点 /usr/local/bin/ups-shutdown-pve，chmod +x
 
-DELAY=0
+set -u
+LOG=/var/log/ups-shutdown.log
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
 
-logger -t ups-shutdown "PVE 节点收到关机指令，${DELAY} 秒后开始关机"
-sleep "$DELAY"
+log "PVE 节点 $(hostname) 开始有序关机"
 
-# 停止本节点上的虚拟机（PVE 关机会自行处理，此处显式记录以便排查）
-qm list | awk 'NR>1 {print $1}' | while read -r vmid; do
-    logger -t ups-shutdown "关闭 VM $vmid"
-    qm shutdown "$vmid" --timeout 60 2>/dev/null || qm stop "$vmid" 2>/dev/null
+# 1. 停 VM / CT（先停客户端，释放 Ceph IO）
+for vmid in $(qm list 2>/dev/null | awk 'NR>1 {print $1}'); do
+  log "  停止 VM $vmid"
+  qm stop "$vmid" --timeout 30 >> "$LOG" 2>&1 || log "  警告：VM $vmid 停止失败，强制停止"
+  qm stop "$vmid" --skiplock 1 >> "$LOG" 2>&1 || true
+done
+for ctid in $(pct list 2>/dev/null | awk 'NR>1 {print $1}'); do
+  log "  停止 CT $ctid"
+  pct stop "$ctid" >> "$LOG" 2>&1 || log "  警告：CT $ctid 停止失败"
 done
 
-sleep 5
-/usr/sbin/poweroff
+# 2. 停 Ceph OSD（维护标志已由主机设置，不会触发重映射）
+log "  停止 ceph-osd.target"
+systemctl stop ceph-osd.target >> "$LOG" 2>&1
+
+# 3. 停 Ceph mon / MGR
+log "  停止 ceph-mon.target / ceph-mgr.target"
+systemctl stop ceph-mon.target >> "$LOG" 2>&1
+systemctl stop ceph-mgr.target >> "$LOG" 2>&1
+
+# 4. 停机
+sleep 3
+log "  节点 $(hostname) poweroff"
+systemctl poweroff

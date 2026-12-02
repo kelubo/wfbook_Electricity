@@ -1,11 +1,17 @@
 #!/bin/sh
-# 计时器到点触发：由 NUT 主机发出 FSD，从机先下线，主机最后关机
+# NUT upssched 命令分发（无 FSD 编排版）
+# 部署到 /usr/bin/upssched-cmd，chmod +x
+
 case "$1" in
-  shutdown)
-    logger -t upssched "断电超时或电池低电量，触发强制关机序列"
-    /usr/sbin/upsmon -c fsd
+  orchestrate)
+    logger -t ups "断电超时 300 秒，启动有序关机编排"
+    /usr/local/bin/ups-orchestrated-shutdown
+    ;;
+  emergency)
+    logger -t ups "电池低电量，启动紧急关机"
+    /usr/local/bin/ups-emergency-shutdown
     ;;
   *)
-    logger -t upssched "未知命令: $1"
+    logger -t ups "upssched-cmd 收到未知参数: $1"
     ;;
 esac

@@ -1,96 +1,175 @@
-# UPS 断电自动关机方案（山特 C10KS + NMC-G2）
+# UPS 断电有序关机方案（山特 C10KS + NMC-G2，Ceph 友好版）
 
-一拖多：一台 Linux 物理机作 NUT 主机轮询 UPS 的 NMC-G2（SNMP），其余 Linux 物理机与 Proxmox 集群节点作从机。市电中断后启动计时器，倒计时内来电则取消，到点仍未来电则触发关机。
+一拖多：一台**非 Ceph 成员的独立 Linux 物理机**作 NUT 主机，通过 SNMP 读 UPS 的 NMC-G2 状态；断电后启动计时器，倒计时内来电则取消，到点仍未来电则由主机通过 SSH 编排所有节点有序关机。
 
-## 两套方案，按环境选择
+## 核心设计：为什么不用 FSD
 
-| 方案 | 目录 | 触发方式 | 适用 |
-|---|---|---|---|
-| **FSD 群发版**（本文档） | `primary/`、`secondary/`、`pve/`、`common/` | 主机 `upsmon -c fsd` 广播，从机各自关机，靠 `DELAY` 错峰 | 无 Ceph 或 Ceph 节点少；拓扑简单 |
-| **无 FSD 编排版** | `无FSD编排/` | NUT 只通知，主机 SSH 逐节点编排，先设 Ceph 维护标志再有序停机 | 有 Ceph 集群，需避免 quorum 丢失触发数据迁移 |
+FSD（Forced Shutdown）是 NUT 的广播式强制关机：主机 `upsmon -c fsd` 后所有从机同时收到信号各自关机。对 Ceph 集群有两个硬伤：
 
-**若有 Ceph 集群，优先用 `无FSD编排/`**：FSD 群发会让多个 mon 无序掉线，3 节点剩 1 个时 quorum 丢失，IO 会 hang；OSD 掉线还会触发 PG 重映射。编排版在还有 quorum 时先设 `noout` 等维护标志，再逐节点停机，从根源避开这两个问题。以下为 FSD 群发版的说明。
+1. 多个 mon 无序掉线，3 节点剩 1 个时 quorum 丢失，仍在运行的 VM 的 IO 会 hang；
+2. OSD 掉线被标记 out，触发 PG 重映射和数据迁移，来电后恢复慢甚至需人工介入。
+
+本方案让 NUT **只负责感知和通知**，关机顺序由编排脚本控制：在还有 quorum 时先设好 Ceph 维护标志，再逐节点停机。依据 Red Hat / IBM 官方 Ceph 停机流程（先设维护标志，再逐节点停服务）。
 
 ## 拓扑与角色
 
 ```
 市电 → 山特 C10KS（内置 NMC-G2，SNMP v2c / RFC1628 MIB）
               │ SNMP/UDP 161
-        NUT 主机（一台 Linux 物理机，netserver）
-              │ NUT 协议 / UDP 3493
-    ┌─────────┼──────────┐
- Linux 物理机  Linux 物理机  Proxmox 集群各节点
-  (netclient)  (netclient)   (netclient + HA 处理)
+        NUT 主机（独立 Linux 物理机，非 Ceph 成员，netserver）
+              │ SSH 免密，按序调用
+    ┌─────────┼──────────────┐
+    v         v              v
+普通 Linux 节点  PVE 节点 1/2/3   （主机最后自关）
+(srv1, srv2)   (Ceph mon+OSD)
 ```
 
-- 网关、交换机等网络设备也须接 UPS，否则从机收不到 FSD。
-- NMC-G2 支持 SNMP v1/v2c/v3、RFC1628 标准 MIB 与 EPPC MIB；默认 Web 账号 admin/admin，SNMP 默认 community public。
+- **主机必须是非 Ceph 成员**：否则设完标志它自己先失去 quorum，编排跑不完。
+- **网关、交换机等网络设备也须接 UPS**，否则 SSH 编排链路会断。
+- NMC-G2 支持 SNMP v1/v2c/v3、RFC1628 标准 MIB 与 EPPC MIB。
+
+## 关机顺序（务必理解）
+
+```
+断电 300 秒仍未来电
+  ↓
+① 趁有 quorum：在 pve1 上设 Ceph 维护标志
+   noout / norecover / norebalance / nobackfill / nodown
+  ↓
+② 关普通 Linux 节点（不影响 Ceph）
+  ↓
+③ 逐节点关 PVE：每节点 停VM → 停OSD → 停mon/MGR → poweroff
+   等该节点 ping 不通，再处理下一台
+  ↓
+④ 主机自己最后关机
+```
+
+3 节点 Ceph 关掉第 1 台后剩 2 个 mon（quorum 成立），关掉第 2 台后只剩 1 个（quorum 丢失）。**所有需要 quorum 的操作必须在还剩 2 个 mon 时完成**——这是步骤 ① 放在最前面的原因。
+
+- `noout`：OSD 下线不标记 out，不触发 PG 重映射
+- `norecover` / `norebalance` / `nobackfill`：阻止后台数据搬运
+- `nodown`：心跳丢失不标记 down
+
+编排中途若市电恢复，每个节点关机前都会复查 `ups.status`，发现 OL 立即中止后续关机（已关节点靠 AC Recovery 自启）。
 
 ## 文件说明
 
-| 路径 | 用途 |
-|---|---|
-| `primary/` | NUT 主机配置（连 NMC-G2 的 SNMP） |
-| `secondary/` | 普通 Linux 物理机从机配置 |
-| `pve/` | Proxmox VE 节点从机配置（含关机脚本与错峰延时） |
-| `common/ups-shutdown` | 通用优雅关机脚本模板（停服务 → 停机） |
+| 文件 | 部署到 | 作用 |
+|---|---|---|
+| `primary/ups.conf` | 主机 `/etc/nut/` | snmp-ups 轮询 NMC-G2 |
+| `primary/nut.conf` | 主机 `/etc/nut/` | `MODE=netserver` |
+| `primary/upsd.conf` | 主机 `/etc/nut/` | 监听 3493 |
+| `primary/upsd.users` | 主机 `/etc/nut/` | upsmon 账号 |
+| `primary/upsmon.conf` | 主机 `/etc/nut/` | 监控 UPS 状态，通知交给 upssched |
+| `primary/upssched.conf` | 主机 `/etc/nut/` | ONBATT 300 秒计时，LOWBATT 30 秒紧急计时 |
+| `primary/upssched-cmd` | 主机 `/usr/bin/` | 计时到点触发对应脚本 |
+| `primary/ups-orchestrated-shutdown` | 主机 `/usr/local/bin/` | 主编排：设标志 → 关普通节点 → 逐节点关 PVE → 自关 |
+| `primary/ups-emergency-shutdown` | 主机 `/usr/local/bin/` | 低电量紧急路径：跳过优雅停机直接 poweroff |
+| `primary/ups-shutdown` | 主机 `/usr/local/bin/` | 主机自身优雅关机（编排最后一步调用） |
+| `pve/ups-shutdown-pve` | 各 PVE 节点 `/usr/local/bin/` | 停 VM/CT → 停 OSD → 停 mon/MGR → poweroff |
+| `pve/post-boot-unset-flags` | 任一 PVE 节点 `/usr/local/bin/` | 来电后清除 Ceph 维护标志 |
+| `secondary/ups-shutdown` | 普通 Linux 节点 `/usr/local/bin/` | 停数据库/应用 → poweroff |
 
-说明：错峰关机由 `pve/ups-shutdown-pve` 中的 `DELAY` 实现（node1=0、node2=30、node3=60 秒）。从机是由主机发出的 FSD 直接触发 `SHUTDOWNCMD` 的，因此不应再在从机上依赖本地 `upssched` 计时器。
+所有脚本和配置文件中的占位符（`<NMC_IP>`、`<强密码>`、`CEPH_NODES`、`LINUX_NODES`）部署前必须替换。
 
-所有示例中的占位符（`<NMC_IP>`、`<主机IP>`、`<强密码>`、`<vmid>`）部署前必须替换。
+> Windows 上编辑的脚本是 CRLF 换行，直接 scp 到 Linux 会报 `bad interpreter`。用 `git clone` 拉取（仓库存的是 LF），或部署后执行 `sed -i 's/\r$//' <脚本>` 转换。
 
-## 部署顺序
+## 部署步骤
 
 ### 1. NMC-G2 侧
-1. 登录 Web 界面，确认 SNMP 已启用、community 已改为非 public 的强 community（读写 community 若用于 UPS 关机命令须单独设置）。
-2. 确认「电池恢复后自动开机输出」类选项已开启；把 UPS 低电量关输出的延时设得**晚于**服务器关机时间。
-3. 记录 NMC-G2 的 IP（示例 `<NMC_IP>`）。
 
-### 2. NUT 主机（一台 Linux 物理机）
-1. `apt install nut nut-server nut-client snmp`（Debian/Ubuntu）或 `dnf install nut nut-client nut-server net-snmp-utils`（RHEL 系）。
-2. 按 `primary/` 中的文件写入 `/etc/nut/`（RHEL 为 `/etc/ups/`）。
-3. `upsd.users` 中把 `<强密码>` 换成真实密码，各从机用同一账号。
-4. `systemctl restart nut-server nut-client`；`upsc c10ks@localhost` 应能读到 `ups.status: OL`、`battery.charge` 等。若读不到状态，把 `ups.conf` 的 `mibs=ietf` 改成 `mibs=eppc` 再试。
-5. `upssched-cmd` 放到 `/usr/bin/` 并 `chmod +x`；`ups-shutdown` 放到 `/usr/local/bin/` 并 `chmod +x`。
-6. 用 `upssched -l` 可查看当前挂起的计时器。
+1. 登录 Web 界面，确认 SNMP 已启用、community 改为强 community。
+2. 确认「电池恢复后自动开机输出」类选项已开启；UPS 低电量关输出的延时设得**晚于**服务器关机时间。
+3. 记录 NMC-G2 的 IP（填入 `primary/ups.conf` 的 `port`）。
 
-### 3. 普通 Linux 从机
-1. `apt install nut-client`。
-2. 按 `secondary/` 写入配置，`<主机IP>` 填 NUT 主机地址，`<强密码>` 与主机一致。
-3. 部署 `common/ups-shutdown`（按本机实际服务修改），`systemctl restart nut-client`。
-4. `upsc c10ks@<主机IP>` 验证能读到状态。
+### 2. SSH 免密
 
-### 4. Proxmox 集群节点
-1. 每个节点按 `pve/` 写入配置，`<主机IP>` 填 NUT 主机地址。
-2. 关键：把数据中心 HA 关机策略设为 freeze，避免全集群同时关机时 HA 互相迁移造成死锁。在任一节点执行：
-   `pvesh set /cluster/options -ha.shutdown_policy freeze`
-   或直接编辑 `/etc/pve/datacenter.cfg` 加入 `ha: shutdown_policy=freeze`。来电且集群恢复后如需自动恢复迁移，可改回 `migrate`。
-3. 错峰：有 Ceph 时，把 `pve/ups-shutdown-pve` 部署到 `/usr/local/bin/ups-shutdown-pve`，并将各节点的 `DELAY` 分别设为 0 / 30 / 60 秒，避免同时失去 quorum 被 fencing；无 Ceph 可全部保持 0。
-4. 每台 VM 设置来电自启：`qm set <vmid> --onboot 1`。
-5. BIOS 开启 AC Recovery = Power On，否则来电后主机不会自行启动。
+在 NUT 主机上生成密钥并分发到所有节点：
 
-## 关键参数说明
+```bash
+ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N ''
+for h in srv1 srv2 pve1 pve2 pve3; do
+  ssh-copy-id -i /root/.ssh/id_ed25519.pub root@$h
+done
+```
 
-| 参数 | 含义 |
-|---|---|
-| `AT ONBATT * START-TIMER shutdown 300` | 市电中断后启动 300 秒计时器 |
-| `AT ONLINE * CANCEL-TIMER shutdown` | 市电恢复则取消计时器 |
-| `AT LOWBATT * START-TIMER shutdown 30` | 电池低电量兜底，30 秒后关机 |
-| `HOSTSYNC 60` | 主机发 FSD 后等待从机下线的秒数 |
-| `upsmon -c fsd` | 主机触发强制关机序列：先通知从机，再关自己 |
-| `SHUTDOWNCMD` | 本机真正执行的关机命令 |
+### 3. NUT 主机
 
-延时 300 秒须明显短于该负载下 UPS 的实际续航，至少留一半余量；C10KS 具体续航以实测为准。
+```bash
+cp primary/{nut.conf,ups.conf,upsd.conf,upsd.users,upsmon.conf,upssched.conf} /etc/nut/
+cp primary/upssched-cmd /usr/bin/
+cp primary/ups-orchestrated-shutdown primary/ups-emergency-shutdown primary/ups-shutdown /usr/local/bin/
+chmod +x /usr/bin/upssched-cmd /usr/local/bin/ups-orchestrated-shutdown \
+         /usr/local/bin/ups-emergency-shutdown /usr/local/bin/ups-shutdown
+systemctl restart nut-server nut-client
+```
+
+按实际节点名修改 `ups-orchestrated-shutdown` 顶部的 `CEPH_FLAG_NODE`、`CEPH_NODES`、`LINUX_NODES`。
+
+`upsmon.conf` 关键行：
+
+```
+MONITOR c10ks@localhost 1 upsmon <强密码> primary
+NOTIFYFLAG ONLINE SYSLOG+EXEC
+NOTIFYFLAG ONBATT SYSLOG+EXEC
+NOTIFYFLAG LOWBATT SYSLOG+EXEC
+NOTIFYCMD /usr/sbin/upssched
+SHUTDOWNCMD "/usr/local/bin/ups-shutdown"
+```
+
+先验证 `upsc c10ks@localhost` 能读到 `ups.status: OL` 和 `battery.charge`。若状态读不出来，把 `ups.conf` 的 `mibs=ietf` 改成 `mibs=eppc`。
+
+### 4. PVE 节点
+
+```bash
+cp pve/ups-shutdown-pve pve/post-boot-unset-flags /usr/local/bin/
+chmod +x /usr/local/bin/ups-shutdown-pve /usr/local/bin/post-boot-unset-flags
+```
+
+`datacenter.cfg` 仍需设 `ha: shutdown_policy=freeze`——本方案虽不用 FSD，但来电自启瞬间 HA 仍可能尝试迁移，freeze 可避免：
+
+```bash
+pvesh set /cluster/options -ha.shutdown_policy freeze
+```
+
+### 5. 普通 Linux 节点
+
+```bash
+cp secondary/ups-shutdown /usr/local/bin/
+chmod +x /usr/local/bin/ups-shutdown
+# 编辑脚本，把停服务列表改成实际的服务名
+```
+
+### 6. 来电恢复
+
+在任一 PVE 节点上，等 `ceph -s` 显示 HEALTH_OK 后执行（脚本内已等待，可重复执行）：
+
+```bash
+/usr/local/bin/post-boot-unset-flags
+```
+
+## 关键参数
+
+| 参数 | 位置 | 说明 |
+|---|---|---|
+| `orchestrate 300` | `upssched.conf` | 断电多久开始关机。**必须小于 UPS 在该负载下的续航减去整个关机流程耗时**。10 kVA 满载可能只有 5～10 分钟，若节点多、逐个等待慢，建议改 180 秒 |
+| `emergency 30` | `upssched.conf` | 电池低电量兜底，一般 30 秒够 |
+| `WAIT_ROUNDS=24` × `WAIT_INTERVAL=5` | 编排脚本 | 单节点最长等待 120 秒。VM 多时可加大，但会拉长总时长 |
+| `CEPH_NODES` / `LINUX_NODES` | 编排脚本顶部 | 按实际主机名改 |
 
 ## 验证清单
 
-1. `upsc c10ks@localhost` 读到 `ups.status: OL`、`battery.charge`。
-2. `upssched -l` 查看计时器状态。
-3. 拔 UPS 市电输入实测三条路径：短时断电（来电取消计时）、长时断电（到点关机）、低电量（兜底关机）。
-4. 不要在业务运行期用 `upsmon -c fsd` 直接测试——它会真的关机，请安排维护窗口。
+1. `upsc c10ks@localhost` 能读到 `ups.status: OL`、`battery.charge`。
+2. SSH 免密：主机 `ssh root@pve1 hostname` 无密码返回。
+3. 确认主机不在 Ceph 集群里。
+4. 确认 PVE `ha.shutdown_policy=freeze` 已生效。
+5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：标志是否设置成功、节点是否按序下线。
+6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，标志已清除。
+7. 所有节点 BIOS 开 AC Recovery = Power On；PVE VM 设 `qm set <vmid> --onboot 1`。
 
-## 注意事项
+## 已知风险
 
-- 交换机/网关必须接 UPS，否则从机因网络中断收不到 FSD，可能各自走 LOWBATT 兜底。
-- PVE 全集群同时关机时，即使 freeze 也可能出现无 quorum 分区与 fencing 告警；错峰延时是缓解手段，建议在测试集群上验证后再上生产。
-- NMC-G2 若设置 SNMP v3，需同步修改 `ups.conf` 的 `snmp_version`、`secLevel`、`secName` 等参数。
+- **SSH 链路依赖网络**：断电后若交换机先掉电，编排会失败。网关/交换机必须接 UPS。
+- **标志残留**：若某节点关机失败或编排中断，`noout` 等标志会一直留着，来电后需手动 `unset`（`post-boot-unset-flags` 幂等，可重复执行）。
+- **总时长比 FSD 长**：逐节点等待会拉长关机过程，务必核算 UPS 续航余量。
+- **主机非 Ceph 成员是硬要求**：若主机也是 Ceph 节点，设标志后它自己会先失去 quorum，编排无法完成。

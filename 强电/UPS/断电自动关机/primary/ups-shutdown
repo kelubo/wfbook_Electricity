@@ -1,0 +1,17 @@
+#!/bin/bash
+# NUT 主机自身关机脚本（编排最后一步调用）
+# 部署到 NUT 主机 /usr/local/bin/ups-shutdown，chmod +x
+
+set -u
+LOG=/var/log/ups-shutdown.log
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+log "NUT 主机 $(hostname) 开始优雅关机"
+
+# 按依赖顺序停本机服务（按实际修改）
+# systemctl stop nginx
+# systemctl stop docker
+sleep 5
+
+log "NUT 主机 poweroff"
+systemctl poweroff
