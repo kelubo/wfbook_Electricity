@@ -1,0 +1,11 @@
+#!/bin/sh
+# 计时器到点触发：由 NUT 主机发出 FSD，从机先下线，主机最后关机
+case "$1" in
+  shutdown)
+    logger -t upssched "断电超时或电池低电量，触发强制关机序列"
+    /usr/sbin/upsmon -c fsd
+    ;;
+  *)
+    logger -t upssched "未知命令: $1"
+    ;;
+esac
