@@ -1,0 +1,22 @@
+#!/bin/bash
+# PVE 节点：只停止 VM / CT（Ceph 客户端），节点与 Ceph 服务保持在线
+# 部署到各 PVE 节点 /usr/local/bin/ups-stop-guests，chmod +x
+# 由 NUT 主机在设 Ceph 维护标志之前调用——客户端必须先退场，否则 pause 标志会冻住 VM 的 IO
+
+set -u
+LOG=/var/log/ups-shutdown.log
+log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+log "节点 $(hostname) 停止所有 VM / CT（Ceph 客户端）"
+
+for vmid in $(qm list 2>/dev/null | awk 'NR>1 {print $1}'); do
+  log "  停止 VM $vmid"
+  qm stop "$vmid" --timeout 30 >> "$LOG" 2>&1 || log "  警告：VM $vmid 停止失败，强制停止"
+  qm stop "$vmid" --skiplock 1 >> "$LOG" 2>&1 || true
+done
+for ctid in $(pct list 2>/dev/null | awk 'NR>1 {print $1}'); do
+  log "  停止 CT $ctid"
+  pct stop "$ctid" >> "$LOG" 2>&1 || log "  警告：CT $ctid 停止失败"
+done
+
+log "节点 $(hostname) 的 VM/CT 已全部停止"

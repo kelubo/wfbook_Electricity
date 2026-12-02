@@ -2,14 +2,19 @@
 # UPS 断电有序关机编排（无 FSD，Ceph 友好）
 # 部署到 NUT 主机 /usr/local/bin/ups-orchestrated-shutdown，chmod +x
 # NUT 主机必须是非 Ceph 成员的独立 Linux 物理机
+# 关机顺序依据 Proxmox 官方 pveceph.adoc「Shutdown PVE + Ceph HCI cluster」：
+#   先停所有 Ceph 客户端（VM/CT）→ 验证 ceph -s → 设 6 个 OSD 标志（含 pause）
+#   → 逐节点关机，先无 MON 节点、有 MON 节点最后
+#   来源：https://git.proxmox.com/  pveceph.adoc  pveceph_shutdown 章节
 
 set -u
 
 LOG=/var/log/ups-shutdown.log
 UPS_NAME="c10ks@localhost"
-CEPH_FLAG_NODE="pve1"                 # 在哪台 PVE 上执行 ceph 命令（需有 admin keyring）
-CEPH_NODES="pve1 pve2 pve3"           # 按实际主机名修改
-LINUX_NODES="srv1 srv2"               # 按实际主机名修改
+GPU_NODES=""                          # GPU 服务器主机名（待用户补充），非 Ceph 成员，第一批关
+LINUX_NODES="srv1 srv2"               # 普通 Linux 节点（非 Ceph 客户端），按实际主机名修改
+CEPH_NODES="pve1 pve2 pve3"           # PVE 节点，顺序必须是：无 MON 节点在前，有 MON 节点在后
+CEPH_FLAG_NODE="pve3"                 # 执行 ceph 命令的节点，应是有 MON 且最后关闭的那台（需 admin keyring）
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no"
 WAIT_ROUNDS=24                        # 等待单节点下线的轮数
 WAIT_INTERVAL=5                       # 每轮间隔秒数，最长 24*5=120 秒
@@ -46,6 +51,20 @@ power_restored(){
   esac
 }
 
+# 等节点真正下线，避免同时操作多节点
+wait_node_down(){
+  local n="$1"
+  for w in $(seq 1 "$WAIT_ROUNDS"); do
+    if ! ping -c1 -W1 "$n" >/dev/null 2>&1; then
+      log "  $n 已下线"
+      return 0
+    fi
+    sleep "$WAIT_INTERVAL"
+  done
+  log "  警告：$n 等待超时仍未下线，继续处理下一节点"
+  return 1
+}
+
 # 二次确认：若编排启动时市电已恢复，直接取消
 if power_restored; then
   log "市电已恢复，取消关机编排"
@@ -55,21 +74,22 @@ fi
 ups_status=$(upsc "$UPS_NAME" ups.status 2>/dev/null || echo "UNKNOWN")
 log "===== 断电超时，启动有序关机编排（状态: $ups_status）====="
 
-# ---------- 步骤 1：趁有 quorum，设置 Ceph 维护标志 ----------
-log "步骤 1/4：设置 Ceph 维护标志（节点 $CEPH_FLAG_NODE）"
-$SSH "root@$CEPH_FLAG_NODE" '
-  ceph osd set noout &&
-  ceph osd set norecover &&
-  ceph osd set norebalance &&
-  ceph osd set nobackfill &&
-  ceph osd set nodown
-' >> "$LOG" 2>&1
-if [ $? -ne 0 ]; then
-  log "警告：维护标志设置失败，继续关机但需来电后手动检查并清除标志"
-fi
+# ---------- 步骤 1：关 GPU 服务器（最省电，非 Ceph 客户端）----------
+log "步骤 1/7：关闭 GPU 服务器（耗电大头优先关）"
+for n in $GPU_NODES; do
+  if power_restored; then
+    log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
+    exit 0
+  fi
+  log "  关闭 GPU 节点 $n（直接 poweroff，不停业务）"
+  $SSH "root@$n" '/usr/local/bin/ups-shutdown' >> "$LOG" 2>&1
+  if [ $? -ne 0 ]; then
+    log "  警告：$n 关机命令执行失败，继续处理下一节点"
+  fi
+done
 
 # ---------- 步骤 2：关普通 Linux 节点 ----------
-log "步骤 2/4：关闭普通 Linux 节点"
+log "步骤 2/7：关闭普通 Linux 节点"
 for n in $LINUX_NODES; do
   if power_restored; then
     log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
@@ -82,45 +102,72 @@ for n in $LINUX_NODES; do
   fi
 done
 
-# ---------- 步骤 3：逐节点关 PVE ----------
-log "步骤 3/4：逐节点关闭 PVE + Ceph"
+# ---------- 步骤 3：先停所有 Ceph 客户端（VM/CT），PVE 节点仍在线 ----------
+# Proxmox 官方要求：先停客户端，再设标志；pause 标志会暂停客户端 IO，
+# 若 VM 还开着就设 pause，VM 会卡死。
+log "步骤 3/7：停止所有 PVE 节点上的 VM / CT（Ceph 客户端先退场）"
 for n in $CEPH_NODES; do
   if power_restored; then
     log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
     exit 0
   fi
-  log "  关闭 $n（停 VM → OSD → mon/MGR → poweroff）"
+  log "  停止 $n 上的 VM/CT"
+  $SSH "root@$n" '/usr/local/bin/ups-stop-guests' >> "$LOG" 2>&1
+  if [ $? -ne 0 ]; then
+    log "  警告：$n 停止 VM/CT 失败，继续处理下一节点"
+  fi
+done
+
+# ---------- 步骤 4：客户端已停，验证 Ceph 仍健康 ----------
+log "步骤 4/7：验证 ceph -s 健康状态（节点 $CEPH_FLAG_NODE）"
+$SSH "root@$CEPH_FLAG_NODE" 'ceph -s' >> "$LOG" 2>&1
+if [ $? -ne 0 ]; then
+  log "  警告：ceph -s 执行失败，仍继续设置标志"
+fi
+
+# ---------- 步骤 5：客户端停完后才设 6 个维护标志（含 pause）----------
+log "步骤 5/7：设置 Ceph 维护标志（节点 $CEPH_FLAG_NODE，含 pause）"
+$SSH "root@$CEPH_FLAG_NODE" '
+  ceph osd set noout &&
+  ceph osd set norecover &&
+  ceph osd set norebalance &&
+  ceph osd set nobackfill &&
+  ceph osd set nodown &&
+  ceph osd set pause
+' >> "$LOG" 2>&1
+if [ $? -ne 0 ]; then
+  log "警告：维护标志设置失败，继续关机但需来电后手动检查并清除标志"
+fi
+
+# ---------- 步骤 6：逐节点关 PVE（先无 MON，有 MON 最后）----------
+log "步骤 6/7：逐节点关闭 PVE + Ceph（先无 MON 节点，有 MON 节点最后）"
+for n in $CEPH_NODES; do
+  if power_restored; then
+    log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
+    exit 0
+  fi
+  log "  关闭 $n（停 OSD → mon/MGR → poweroff，VM 已在步骤 3 停止）"
   $SSH "root@$n" '/usr/local/bin/ups-shutdown-pve' >> "$LOG" 2>&1
   if [ $? -ne 0 ]; then
     log "  警告：$n 关机命令执行失败"
   fi
-  # 等该节点真正下线，避免同时操作多节点
-  for w in $(seq 1 "$WAIT_ROUNDS"); do
-    if ! ping -c1 -W1 "$n" >/dev/null 2>&1; then
-      log "  $n 已下线"
-      break
-    fi
-    sleep "$WAIT_INTERVAL"
-  done
-  if ping -c1 -W1 "$n" >/dev/null 2>&1; then
-    log "  警告：$n 等待超时仍未下线，继续处理下一节点"
-  fi
+  wait_node_down "$n"
 done
 
-# ---------- 步骤 4：预约关 UPS 总输出（必须在主机自关之前）----------
+# ---------- 步骤 7：预约关 UPS 总输出（必须在主机自关之前）----------
 if [ "$UPS_OUTPUT_OFF" -ne 1 ]; then
-  log "步骤 4/5：UPS_OUTPUT_OFF=0，跳过主动关输出（依赖 NMC 低电量策略）"
+  log "步骤 7/8：UPS_OUTPUT_OFF=0，跳过主动关输出（依赖 NMC 低电量策略）"
 elif power_restored; then
-  log "步骤 4/5：市电已恢复，跳过关输出"
+  log "步骤 7/8：市电已恢复，跳过关输出"
 else
-  log "步骤 4/5：预约关闭 UPS 总输出（网络设备随之断电，来电自动恢复）"
+  log "步骤 7/8：预约关闭 UPS 总输出（网络设备随之断电，来电自动恢复）"
   schedule_ups_output_off "$UPS_OUTPUT_DELAY"
 fi
 
-# ---------- 步骤 5：主机自己最后关机（树莓派不执行 poweroff）----------
+# ---------- 收尾：主机自己最后关机（树莓派不执行 poweroff）----------
 if [ "$HOST_SHUTDOWN" -eq 1 ]; then
-  log "步骤 5/5：主机最后关机"
+  log "步骤 8/8：主机最后关机"
   /usr/local/bin/ups-shutdown >> "$LOG" 2>&1
 else
-  log "步骤 5/5：HOST_SHUTDOWN=0，主机不执行 poweroff（UPS 输出关闭后自然断电，来电自启）"
+  log "步骤 8/8：HOST_SHUTDOWN=0，主机不执行 poweroff（UPS 输出关闭后自然断电，来电自启）"
 fi

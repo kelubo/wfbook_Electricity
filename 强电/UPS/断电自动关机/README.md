@@ -9,7 +9,7 @@ FSD（Forced Shutdown）是 NUT 的广播式强制关机：主机 `upsmon -c fsd
 1. 多个 mon 无序掉线，3 节点剩 1 个时 quorum 丢失，仍在运行的 VM 的 IO 会 hang；
 2. OSD 掉线被标记 out，触发 PG 重映射和数据迁移，来电后恢复慢甚至需人工介入。
 
-本方案让 NUT **只负责感知和通知**，关机顺序由编排脚本控制：在还有 quorum 时先设好 Ceph 维护标志，再逐节点停机。依据 Red Hat / IBM 官方 Ceph 停机流程（先设维护标志，再逐节点停服务）。
+本方案让 NUT **只负责感知和通知**，关机顺序由编排脚本控制：**先停所有 Ceph 客户端（VM/CT），验证集群健康，再设维护标志，最后逐节点停机**。依据 Proxmox 官方文档 `pveceph.adoc`「Shutdown PVE + Ceph HCI cluster」及 Red Hat Ceph Storage 管理指南。注意标志里包含 `pause`（冻结客户端 IO），必须在 VM 全部停止后才能设，否则 VM 会卡死。
 
 ## 拓扑与角色
 
@@ -18,10 +18,10 @@ FSD（Forced Shutdown）是 NUT 的广播式强制关机：主机 `upsmon -c fsd
               │ SNMP/UDP 161
         NUT 主机（独立 Linux 物理机，非 Ceph 成员，netserver）
               │ SSH 免密，按序调用
-    ┌─────────┼──────────────┐
-    v         v              v
-普通 Linux 节点  PVE 节点 1/2/3   （主机最后自关）
-(srv1, srv2)   (Ceph mon+OSD)
+    ┌─────────┼──────────────┬─────────┐
+    v         v              v         v
+GPU 服务器×3  普通 Linux 节点  PVE 节点 1/2/3  NVR
+(待补主机名)  (srv1, srv2)   (Ceph mon+OSD)  (本地录像盘，须优雅关机)
 ```
 
 - **主机必须是非 Ceph 成员**：否则设完标志它自己先失去 quorum，编排跑不完。
@@ -100,20 +100,23 @@ OID 前缀 `.1.3.6.1.2.1.33.1.8` 的含义：`1.3.6.1` 是 ISO 标准树，`.2` 
 flowchart TD
     A["市电中断"] --> B{"300 秒后仍无电?"}
     B -- 来电 --> Z["取消计时，不关机"]
-    B -- 断电 --> C["设 Ceph 维护标志<br/>趁 quorum 还在"]
+    B -- 断电 --> C["关 GPU 服务器×3<br/>耗电大头，直接 poweroff"]
     C --> D["关普通 Linux 节点<br/>逐个等待下线"]
-    D --> E["逐节点关 PVE<br/>停 VM → OSD → mon/MGR → poweroff"]
-    E --> F{"编排期间来电?"}
-    F -- 是 --> Z
-    F -- 否 --> G["调用 schedule_ups_output_off"]
+    D --> E["逐节点停 VM/CT<br/>Ceph 客户端先退场"]
+    E --> F["验证 ceph -s 健康"]
+    F --> G["设 6 个 OSD 标志<br/>含 pause 冻结客户端 IO"]
+    G --> H["逐节点关 PVE<br/>先无 MON 后 MON<br/>停 OSD → mon/MGR → poweroff"]
+    H --> I{"编排期间来电?"}
+    I -- 是 --> Z
+    I -- 否 --> J["调用 schedule_ups_output_off"]
     subgraph SNMP["SNMP 四次写入（顺序固定）"]
-        G1[".1.0 = 1<br/>shutdownType=output"] --> G2[".3.0 = 0<br/>startupAfterDelay"]
-        G2 --> G3[".5.0 = 1<br/>autoRestart=on"]
-        G3 --> G4[".2.0 = N<br/>触发关输出倒计时"]
+        J1[".1.0 = 1<br/>shutdownType=output"] --> J2[".3.0 = 0<br/>startupAfterDelay"]
+        J2 --> J3[".5.0 = 1<br/>autoRestart=on"]
+        J3 --> J4[".2.0 = N<br/>触发关输出倒计时"]
     end
-    G --> G1
-    G4 --> H["主机收尾<br/>x86 自关 / 树莓派保持运行"]
-    H --> I["N 秒后 UPS 关输出<br/>电池停止放电"]
+    J --> J1
+    J4 --> K["主机收尾<br/>x86 自关 / 树莓派保持运行"]
+    K --> L["N 秒后 UPS 关输出<br/>电池停止放电"]
 ```
 
 时序硬约束：SNMP 写入必须发生在**主机自关之前、所有服务器关机之后**。主机一 `poweroff` 就发不出 SNMP；提前关输出则会切断 SSH 链路，编排跑不完。编排中途若市电恢复，每个节点关机前都会复查 `ups.status`，发现 OL 立即中止后续关机。
@@ -126,7 +129,7 @@ flowchart TD
     B --> C["NMC 自动开输出<br/>预约开机 + autoRestart"]
     C --> D["网络设备先起<br/>交换机、网关就绪"]
     D --> E["服务器自启<br/>BIOS AC Recovery / VM onboot"]
-    E --> F["PVE 执行 post-boot-unset-flags<br/>清除 Ceph 维护标志"]
+    E --> F["PVE 执行 post-boot-unset-flags<br/>反序清除 6 个标志，pause 最先"]
     F --> G["集群恢复 HEALTH_OK"]
 ```
 
@@ -167,7 +170,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | 设备 | 已确认信息 | 待补充 | 关机策略（已定） |
 |---|---|---|---|
 | **硬盘录像机 NVR** | 接在 C10KS 上；录像存本地磁盘 | 品牌型号、固件版本 | **必须优雅关机**，排在服务器全关之后、UPS 关总输出之前。突然断电会损坏录像盘文件系统。固件 ≥V4.1.70 build 190307 的海康可用 SNMP-UPS 原生联动；否则用厂商 API（`PUT /ISAPI/System/shutdown` / `magicBox.cgi?action=shutdown`，须真机验证），无 shutdown 接口则走兜底方案 |
-| **GPU 服务器 ×3** | 物理机；接在 C10KS 上；不使用 Ceph；业务无需先停（可直接关机） | 主机名、BIOS 来电自启是否开启 | **第一批关机**：设 Ceph 标志后、普通节点之前，直接 `systemctl poweroff`。耗电大，早关可为 Ceph 节点争取电池时间。非 Ceph 成员，提前关不影响 quorum。⚠️ 仍须走系统 poweroff，不能留到 UPS 总输出硬断 |
+| **GPU 服务器 ×3** | 物理机；接在 C10KS 上；不使用 Ceph；业务无需先停（可直接关机） | 主机名、BIOS 来电自启是否开启 | **第一批关机**：在任何 Ceph 操作之前，直接 `systemctl poweroff`。耗电大，早关可为 Ceph 节点争取电池时间。非 Ceph 成员，提前关不影响 quorum。⚠️ 仍须走系统 poweroff，不能留到 UPS 总输出硬断 |
 | **交换机** | 已接 UPS | 型号、数量 | 随 UPS 总输出断电，来电自动上电；不逐个关（多数无关机命令，提前断会切断 SSH 编排链路） |
 | **路由器** | 已接 UPS | 型号、数量 | 同上 |
 | **无线控制器 AC** | 已接 UPS | 型号、数量 | 同上 |
@@ -203,29 +206,46 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 ## 关机顺序（务必理解）
 
+> **2026-12-02 修正**：早期版本把「设 Ceph 标志」放在关 VM 之前，且缺 `pause` 标志，顺序是错的。现按 Proxmox 官方文档 `pveceph.adoc` 的「Shutdown PVE + Ceph HCI cluster」章节重排。核心原则：**Ceph 是服务方，VM 是客户方——客户先退场，服务方才能收摊。**
+
 ```
 断电 300 秒仍未来电
   ↓
-① 趁有 quorum：在 pve1 上设 Ceph 维护标志
-   noout / norecover / norebalance / nobackfill / nodown
+① 关 GPU 服务器 ×3（耗电大头优先，非 Ceph 客户端，直接 poweroff）
   ↓
-② 关普通 Linux 节点（不影响 Ceph）
+② 关普通 Linux 节点（非 Ceph 客户端）
   ↓
-③ 逐节点关 PVE：每节点 停VM → 停OSD → 停mon/MGR → poweroff
-   等该节点 ping 不通，再处理下一台
+③ 逐节点停所有 VM / CT（Ceph 客户端退场，PVE 节点与 Ceph 仍在线）
   ↓
-④ 预约关闭 UPS 总输出（网络设备、树莓派一并断电，来电自动恢复）
+④ 验证 ceph -s 健康（客户端已停，服务仍正常）
   ↓
-⑤ 主机自己最后关机（x86）／不执行 poweroff（树莓派）
+⑤ 设 6 个 Ceph 维护标志：
+   noout / norecover / norebalance / nobackfill / nodown / pause
+  ↓
+⑥ 逐节点关 PVE：每节点 停OSD → 停mon/MGR → poweroff
+   顺序：先关无 MON 节点，有 MON 节点最后；等 ping 不通再处理下一台
+  ↓
+⑦ 预约关闭 UPS 总输出（网络设备、树莓派一并断电，来电自动恢复）
+  ↓
+⑧ 主机自己最后关机（x86）／不执行 poweroff（树莓派）
 ```
 
-3 节点 Ceph 关掉第 1 台后剩 2 个 mon（quorum 成立），关掉第 2 台后只剩 1 个（quorum 丢失）。**所有需要 quorum 的操作必须在还剩 2 个 mon 时完成**——这是步骤 ① 放在最前面的原因。
+**为什么 `pause` 必须最后设**：`pause` 会冻结 Ceph 的所有客户端 IO。如果 VM 还在跑就设它，VM 的读写会直接卡死。所以必须先把 VM/CT 全停、再验证 `ceph -s` 健康、最后才设标志。
+
+六个标志的作用：
 
 - `noout`：OSD 下线不标记 out，不触发 PG 重映射
 - `norecover` / `norebalance` / `nobackfill`：阻止后台数据搬运
 - `nodown`：心跳丢失不标记 down
+- `pause`：**暂停客户端 IO**（这也是来电后必须先清它的原因）
+
+**MON 节点顺序**：官方要求先关没有 MON 的节点，有 MON 的节点最后关；来电时反过来先开 MON 节点。`CEPH_NODES` 变量必须按此顺序填写，`CEPH_FLAG_NODE` 应设成有 MON 且最后关的那台。
+
+3 节点 Ceph 关掉第 1 台后剩 2 个 mon（quorum 成立），关掉第 2 台后只剩 1 个（quorum 丢失）。设标志和验证操作都必须在至少 2 个 mon 在线时完成——因为步骤 ③⑤ 都在步骤 ⑥ 逐节点关机之前，天然满足。
 
 编排中途若市电恢复，每个节点关机前都会复查 `ups.status`，发现 OL 立即中止后续关机（已关节点靠 AC Recovery 自启）。
+
+**权威依据**：Proxmox `pveceph.adoc` 的 `pveceph_shutdown` 章节（2024 年合入），Red Hat Ceph Storage 管理指南「关闭并重启集群」，二者流程一致。
 
 ## 文件说明
 
@@ -238,14 +258,15 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 | `primary/upsmon.conf` | 主机 `/etc/nut/` | 监控 UPS 状态，通知交给 upssched |
 | `primary/upssched.conf` | 主机 `/etc/nut/` | ONBATT 300 秒计时，LOWBATT 30 秒紧急计时 |
 | `primary/upssched-cmd` | 主机 `/usr/bin/` | 计时到点触发对应脚本 |
-| `primary/ups-orchestrated-shutdown` | 主机 `/usr/local/bin/` | 主编排：设标志 → 关普通节点 → 逐节点关 PVE → 自关 |
+| `primary/ups-orchestrated-shutdown` | 主机 `/usr/local/bin/` | 主编排：关 GPU → 关普通节点 → 停 VM/CT → 验证 ceph → 设 6 标志 → 逐节点关 PVE → 关输出 → 自关 |
 | `primary/ups-emergency-shutdown` | 主机 `/usr/local/bin/` | 低电量紧急路径：跳过优雅停机直接 poweroff |
 | `primary/ups-shutdown` | 主机 `/usr/local/bin/` | 主机自身优雅关机（编排最后一步调用） |
-| `pve/ups-shutdown-pve` | 各 PVE 节点 `/usr/local/bin/` | 停 VM/CT → 停 OSD → 停 mon/MGR → poweroff |
-| `pve/post-boot-unset-flags` | 任一 PVE 节点 `/usr/local/bin/` | 来电后清除 Ceph 维护标志 |
+| `pve/ups-stop-guests` | 各 PVE 节点 `/usr/local/bin/` | **只停 VM/CT**（Ceph 客户端），节点与 Ceph 保持在线，供设标志前调用 |
+| `pve/ups-shutdown-pve` | 各 PVE 节点 `/usr/local/bin/` | 停 OSD → 停 mon/MGR → poweroff（VM 已由 up-stop-guests 停止） |
+| `pve/post-boot-unset-flags` | 任一 PVE 节点 `/usr/local/bin/` | 来电后按反序清除 6 个标志（pause 最先清） |
 | `secondary/ups-shutdown` | 普通 Linux 节点 `/usr/local/bin/` | 停数据库/应用 → poweroff |
 
-所有脚本和配置文件中的占位符（`<NMC_IP>`、`<强密码>`、`CEPH_NODES`、`LINUX_NODES`）部署前必须替换。
+所有脚本和配置文件中的占位符（`<NMC_IP>`、`<强密码>`、`CEPH_NODES`、`CEPH_FLAG_NODE`、`GPU_NODES`、`LINUX_NODES`）部署前必须替换。
 
 > Windows 上编辑的脚本是 CRLF 换行，直接 scp 到 Linux 会报 `bad interpreter`。用 `git clone` 拉取（仓库存的是 LF），或部署后执行 `sed -i 's/\r$//' <脚本>` 转换。
 
@@ -265,7 +286,7 @@ snmpget -v2c -c <RW社区> <NMC_IP> .1.3.6.1.2.1.33.1.8.5.0
 
 ```bash
 ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N ''
-for h in srv1 srv2 pve1 pve2 pve3; do
+for h in srv1 srv2 pve1 pve2 pve3 <GPU节点主机名>; do
   ssh-copy-id -i /root/.ssh/id_ed25519.pub root@$h
 done
 ```
@@ -281,7 +302,9 @@ chmod +x /usr/bin/upssched-cmd /usr/local/bin/ups-orchestrated-shutdown \
 systemctl restart nut-server nut-client
 ```
 
-按实际节点名修改 `ups-orchestrated-shutdown` 顶部的 `CEPH_FLAG_NODE`、`CEPH_NODES`、`LINUX_NODES`；填好 `NMC_IP`、`SNMP_RW_COMMUNITY`。主机需装 `snmp` 包提供 `snmpset`（`apt install -y snmp`）。x86 主机把 `UPS_OUTPUT_DELAY` 改为 180。
+按实际节点名修改 `ups-orchestrated-shutdown` 顶部的 `GPU_NODES`、`LINUX_NODES`、`CEPH_NODES`、`CEPH_FLAG_NODE`；填好 `NMC_IP`、`SNMP_RW_COMMUNITY`。`CEPH_NODES` 必须按「无 MON 在前、有 MON 在后」排列，`CEPH_FLAG_NODE` 设成最后关的那台有 MON 节点。主机需装 `snmp` 包提供 `snmpset`（`apt install -y snmp`）。x86 主机把 `UPS_OUTPUT_DELAY` 改为 180。
+
+各 PVE 节点需部署**两个**脚本：`ups-stop-guests`（只停 VM/CT，供步骤 3 调用）与 `ups-shutdown-pve`（停 OSD/mon + poweroff，供步骤 6 调用），均 `chmod +x`。
 
 `upsmon.conf` 关键行：
 
@@ -332,7 +355,10 @@ chmod +x /usr/local/bin/ups-shutdown
 | `orchestrate 300` | `upssched.conf` | 断电多久开始关机。**必须小于 UPS 在该负载下的续航减去整个关机流程耗时**。10 kVA 满载可能只有 5～10 分钟，若节点多、逐个等待慢，建议改 180 秒 |
 | `emergency 30` | `upssched.conf` | 电池低电量兜底，一般 30 秒够 |
 | `WAIT_ROUNDS=24` × `WAIT_INTERVAL=5` | 编排脚本 | 单节点最长等待 120 秒。VM 多时可加大，但会拉长总时长 |
-| `CEPH_NODES` / `LINUX_NODES` | 编排脚本顶部 | 按实际主机名改 |
+| `GPU_NODES` | 编排脚本顶部 | 3 台 GPU 服务器主机名，待补；留空则跳过该步 |
+| `CEPH_NODES` | 编排脚本顶部 | PVE 节点，**顺序必须是无 MON 节点在前、有 MON 节点最后** |
+| `CEPH_FLAG_NODE` | 编排脚本顶部 | 执行 ceph 命令的节点，应是有 MON 且最后关的那台 |
+| `LINUX_NODES` | 编排脚本顶部 | 普通 Linux 节点，按实际主机名改 |
 | `HOST_SHUTDOWN=1` | 两个关机脚本顶部 | x86 主机最后关机；**树莓派改 0**，主机不执行 poweroff |
 | `UPS_OUTPUT_OFF=1` | 两个关机脚本顶部 | 1=关完服务器后主动关 UPS 总输出（含网络设备）；0=留给 NMC 低电量策略 |
 | `NMC_IP` / `SNMP_RW_COMMUNITY` | 两个关机脚本顶部 | NMC 管理 IP 与读写 community；只读 community 无法关输出 |
@@ -346,8 +372,8 @@ chmod +x /usr/local/bin/ups-shutdown
 2. SSH 免密：主机 `ssh root@pve1 hostname` 无密码返回。
 3. 确认主机不在 Ceph 集群里。
 4. 确认 PVE `ha.shutdown_policy=freeze` 已生效。
-5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：标志是否设置成功、节点是否按序下线。
-6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，标志已清除。
+5. 拔 UPS 市电输入实测，观察日志 `/var/log/ups-shutdown.log`：顺序是否为 GPU → 普通节点 → 停 VM/CT → `ceph -s` → 设 6 标志 → 逐节点关 PVE（先无 MON）。
+6. 恢复市电后确认 `ceph -s` 回到 HEALTH_OK，6 个标志（含 pause）已清除；若 pause 未清，VM 启动会卡住。
 7. x86 主机与所有节点 BIOS 开 AC Recovery = Power On（树莓派主机无需此步，改为确认 `HOST_SHUTDOWN=0`）；PVE VM 设 `qm set <vmid> --onboot 1`。
 8. NMC-G2 Web 确认「停电关机」阈值 30% 与「电池恢复后自动开机输出」已配置；`snmpset` 探测 RFC1628 控制组可写。
 9. 实测：拔市电后观察日志出现“已预约 N 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电；恢复市电确认全部自启，PVE 清标志。
@@ -355,7 +381,9 @@ chmod +x /usr/local/bin/ups-shutdown
 ## 已知风险
 
 - **SSH 链路依赖网络**：断电后若交换机先掉电，编排会失败。网关/交换机必须接 UPS。
-- **标志残留**：若某节点关机失败或编排中断，`noout` 等标志会一直留着，来电后需手动 `unset`（`post-boot-unset-flags` 幂等，可重复执行）。
+- **标志残留**：若某节点关机失败或编排中断，`noout` 等标志会一直留着，来电后需手动 `unset`（`post-boot-unset-flags` 幂等，可重复执行）。**`pause` 未清会导致所有 VM IO 冻结**，开机自启脚本必须可靠。
+- **pause 时序**：`pause` 只能在 VM/CT 全部停止后设置；若 VM 仍在运行就设，VM 会立即卡死。编排已把「停 VM」放在「设标志」之前，不要手工调整顺序。
+- **MON 节点顺序**：必须先关无 MON 节点、最后关有 MON 节点；来电时反过来先开 MON 节点。顺序错了会反复丢 quorum。
 - **总时长比 FSD 长**：逐节点等待会拉长关机过程，务必核算 UPS 续航余量。
 - **主机非 Ceph 成员是硬要求**：若主机也是 Ceph 节点，设标志后它自己会先失去 quorum，编排无法完成。
 - **RW community 安全**：`snmpset` 需要读写 community，仅限内网，勿用默认值；NMC 管理口不应暴露到公网。
@@ -473,7 +501,7 @@ upsc c10ks@localhost battery.charge   # 应输出百分比
 
 ```bash
 ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N ''
-for h in srv1 srv2 pve1 pve2 pve3; do
+for h in srv1 srv2 pve1 pve2 pve3 <GPU节点主机名>; do
   ssh-copy-id -i /root/.ssh/id_ed25519.pub root@$h
 done
 ssh root@pve1 hostname            # 逐个验证无密码返回主机名
@@ -493,8 +521,9 @@ chmod +x /usr/bin/upssched-cmd /usr/local/bin/ups-*
 
 ```
 HOST_SHUTDOWN=0                       # 原来是 1，树莓派必须改 0
-CEPH_FLAG_NODE="pve1"
-CEPH_NODES="pve1 pve2 pve3"
+GPU_NODES="gpu1 gpu2 gpu3"             # 3 台 GPU 服务器主机名（待补）
+CEPH_FLAG_NODE="pve3"                 # 有 MON 且最后关的那台
+CEPH_NODES="pve1 pve2 pve3"           # 无 MON 在前，有 MON 在后
 LINUX_NODES="srv1 srv2"
 NMC_IP="192.168.1.20"                 # NMC-G2 管理 IP
 SNMP_RW_COMMUNITY="<RW社区>"          # 读写 community
@@ -514,8 +543,9 @@ sed -i 's/\r$//' /usr/bin/upssched-cmd /usr/local/bin/ups-*
 
 在**各节点**上做（树莓派只是通过 SSH 调用）：
 
-- PVE 节点：`pve/ups-shutdown-pve` → `/usr/local/bin/`，`chmod +x`，确认 `pvesh set /cluster/options -ha.shutdown_policy freeze`
+- PVE 节点：`pve/ups-stop-guests`（停 VM/CT）与 `pve/ups-shutdown-pve`（停 OSD/mon + poweroff）**两个脚本**都放到 `/usr/local/bin/`，`chmod +x`；确认 `pvesh set /cluster/options -ha.shutdown_policy freeze`
 - 普通节点：`secondary/ups-shutdown` → `/usr/local/bin/`，`chmod +x`，编辑里面的服务列表
+- GPU 节点：`secondary/ups-shutdown` → `/usr/local/bin/`，`chmod +x`，无需改服务列表（直接 poweroff）
 
 ### A9. 重启服务并实测
 
@@ -528,7 +558,7 @@ systemctl status nut-monitor | head
 
 1. `upsc c10ks@localhost ups.status` → `OL`
 2. 拔 UPS 市电输入，观察定时器（可 `upsschedctl -l` 查看）
-3. `tail -f /var/log/ups-shutdown.log`，看标志是否设置、节点是否按序下线
+3. `tail -f /var/log/ups-shutdown.log`，看顺序是否为 GPU → 普通节点 → 停 VM/CT → 验证 ceph → 设 6 标志 → 逐节点关 PVE
 4. 确认日志出现“已预约 10 秒后关闭 UPS 输出”，到点后网络设备与树莓派断电
 5. 恢复市电，确认节点自启回来，在 PVE 上跑 `post-boot-unset-flags` 清标志
 
