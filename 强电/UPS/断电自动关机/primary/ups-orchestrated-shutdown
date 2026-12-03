@@ -10,6 +10,7 @@
 set -u
 
 LOG=/var/log/ups-shutdown.log
+CANCEL_FILE=/run/nut/cancel          # 运维干预：touch 此文件可在提交点前取消本次关机
 UPS_NAME="c10ks@localhost"
 GPU_NODES=""                          # GPU 服务器主机名（待用户补充），非 Ceph 成员，第一批关
 LINUX_NODES="srv1 srv2"               # 普通 Linux 节点（非 Ceph 客户端），按实际主机名修改
@@ -25,6 +26,22 @@ SNMP_RW_COMMUNITY="<RW社区>"          # SNMPv2c 读写 community（只读 comm
 UPS_OUTPUT_DELAY=10                   # 关输出延时秒数；x86 主机改为 180，留足主机 poweroff 时间
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+# 提交点状态：0=尚未提交（可安全中止）；1=已提交（必须关到底，不再中止）
+COMMITTED=0
+
+# 判断当前是否允许中止：仅在提交点之前、且市电已恢复时返回 0
+# 提交点之后即使来电也绝不中止——中间态（标志已设、VM 半停）比关到底更危险
+abort_allowed(){
+  [ "$COMMITTED" -eq 0 ] || return 1
+  power_restored
+}
+
+# 来电时记录一次事件（提交点之后调用），不中止流程
+note_power_restored(){
+  log "  注意：检测到市电已恢复，但已越过不可逆提交点，继续关到底（来电后靠全关全开恢复）"
+}
+
 
 # 通过 RFC1628 标准 MIB 预约关 UPS 输出；来电后由 NMC 自动恢复
 # 顺序不可乱：先设好「关机后的行为」，最后一步才触发倒计时
@@ -71,14 +88,21 @@ if power_restored; then
   exit 0
 fi
 
+# 运维取消开关：提交点之前允许人工 touch /run/nut/cancel 拦截本次关机
+if [ -e "$CANCEL_FILE" ]; then
+  log "检测到取消标志 $CANCEL_FILE（提交点之前），取消关机编排"
+  exit 0
+fi
+
 ups_status=$(upsc "$UPS_NAME" ups.status 2>/dev/null || echo "UNKNOWN")
 log "===== 断电超时，启动有序关机编排（状态: $ups_status）====="
+log "提交点 = 开始停主集群 VM 之前；此前来电或 touch $CANCEL_FILE 可安全中止，此后必须关到底"
 
-# ---------- 步骤 1：关 GPU 服务器（最省电，非 Ceph 客户端）----------
-log "步骤 1/7：关闭 GPU 服务器（耗电大头优先关）"
+# ---------- 步骤 1/8：关 GPU 服务器（最省电，非 Ceph 客户端）----------
+log "步骤 1/8：关闭 GPU 服务器（耗电大头优先关）"
 for n in $GPU_NODES; do
-  if power_restored; then
-    log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
+  if abort_allowed || [ -e "$CANCEL_FILE" ]; then
+    log "  市电已恢复或已取消，中止后续关机（已关节点靠带外 iDRAC 开机恢复）"
     exit 0
   fi
   log "  关闭 GPU 节点 $n（直接 poweroff，不停业务）"
@@ -88,11 +112,11 @@ for n in $GPU_NODES; do
   fi
 done
 
-# ---------- 步骤 2：关普通 Linux 节点 ----------
-log "步骤 2/7：关闭普通 Linux 节点"
+# ---------- 步骤 2/8：关普通 Linux 节点 ----------
+log "步骤 2/8：关闭普通 Linux 节点"
 for n in $LINUX_NODES; do
-  if power_restored; then
-    log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
+  if abort_allowed || [ -e "$CANCEL_FILE" ]; then
+    log "  市电已恢复或已取消，中止后续关机（已关节点靠带外 iDRAC 开机恢复）"
     exit 0
   fi
   log "  关闭 $n"
@@ -102,15 +126,21 @@ for n in $LINUX_NODES; do
   fi
 done
 
-# ---------- 步骤 3：先停所有 Ceph 客户端（VM/CT），PVE 节点仍在线 ----------
+# ---------- 不可逆提交点 ----------
+# 越过此点开始停主集群 VM：此后即使来电也绝不中止（标志已设/VM 半停的中间态最危险）
+if [ -e "$CANCEL_FILE" ] || power_restored; then
+  log "提交点前复查：市电已恢复或已取消，安全中止（Ceph/VM 从未被触碰，状态天然一致）"
+  exit 0
+fi
+COMMITTED=1
+log ">>> 进入不可逆提交点：此后若来电只记录事件、坚持关到底 <<<"
+
+# ---------- 步骤 3/8：先停所有 Ceph 客户端（VM/CT），PVE 节点仍在线 ----------
 # Proxmox 官方要求：先停客户端，再设标志；pause 标志会暂停客户端 IO，
 # 若 VM 还开着就设 pause，VM 会卡死。
-log "步骤 3/7：停止所有 PVE 节点上的 VM / CT（Ceph 客户端先退场）"
+log "步骤 3/8：停止所有 PVE 节点上的 VM / CT（Ceph 客户端先退场）"
 for n in $CEPH_NODES; do
-  if power_restored; then
-    log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
-    exit 0
-  fi
+  if power_restored; then note_power_restored; fi
   log "  停止 $n 上的 VM/CT"
   $SSH "root@$n" '/usr/local/bin/ups-stop-guests' >> "$LOG" 2>&1
   if [ $? -ne 0 ]; then
@@ -118,15 +148,15 @@ for n in $CEPH_NODES; do
   fi
 done
 
-# ---------- 步骤 4：客户端已停，验证 Ceph 仍健康 ----------
-log "步骤 4/7：验证 ceph -s 健康状态（节点 $CEPH_FLAG_NODE）"
+# ---------- 步骤 4/8：客户端已停，验证 Ceph 仍健康 ----------
+log "步骤 4/8：验证 ceph -s 健康状态（节点 $CEPH_FLAG_NODE）"
 $SSH "root@$CEPH_FLAG_NODE" 'ceph -s' >> "$LOG" 2>&1
 if [ $? -ne 0 ]; then
   log "  警告：ceph -s 执行失败，仍继续设置标志"
 fi
 
-# ---------- 步骤 5：客户端停完后才设 6 个维护标志（含 pause）----------
-log "步骤 5/7：设置 Ceph 维护标志（节点 $CEPH_FLAG_NODE，含 pause）"
+# ---------- 步骤 5/8：客户端停完后才设 6 个维护标志（含 pause）----------
+log "步骤 5/8：设置 Ceph 维护标志（节点 $CEPH_FLAG_NODE，含 pause）"
 $SSH "root@$CEPH_FLAG_NODE" '
   ceph osd set noout &&
   ceph osd set norecover &&
@@ -139,13 +169,10 @@ if [ $? -ne 0 ]; then
   log "警告：维护标志设置失败，继续关机但需来电后手动检查并清除标志"
 fi
 
-# ---------- 步骤 6：逐节点关 PVE（先无 MON，有 MON 最后）----------
-log "步骤 6/7：逐节点关闭 PVE + Ceph（先无 MON 节点，有 MON 节点最后）"
+# ---------- 步骤 6/8：逐节点关 PVE（先无 MON，有 MON 最后）----------
+log "步骤 6/8：逐节点关闭 PVE + Ceph（先无 MON 节点，有 MON 节点最后）"
 for n in $CEPH_NODES; do
-  if power_restored; then
-    log "  市电已恢复，中止后续关机（已关节点靠 AC Recovery 自启）"
-    exit 0
-  fi
+  if power_restored; then note_power_restored; fi
   log "  关闭 $n（停 OSD → mon/MGR → poweroff，VM 已在步骤 3 停止）"
   $SSH "root@$n" '/usr/local/bin/ups-shutdown-pve' >> "$LOG" 2>&1
   if [ $? -ne 0 ]; then
@@ -154,17 +181,17 @@ for n in $CEPH_NODES; do
   wait_node_down "$n"
 done
 
-# ---------- 步骤 7：预约关 UPS 总输出（必须在主机自关之前）----------
+# ---------- 步骤 7/8：预约关 UPS 总输出（必须在主机自关之前）----------
 if [ "$UPS_OUTPUT_OFF" -ne 1 ]; then
   log "步骤 7/8：UPS_OUTPUT_OFF=0，跳过主动关输出（依赖 NMC 低电量策略）"
 elif power_restored; then
-  log "步骤 7/8：市电已恢复，跳过关输出"
+  log "步骤 7/8：市电已恢复，跳过关输出（节点已全关，来电后按开机流程恢复）"
 else
   log "步骤 7/8：预约关闭 UPS 总输出（网络设备随之断电，来电自动恢复）"
   schedule_ups_output_off "$UPS_OUTPUT_DELAY"
 fi
 
-# ---------- 收尾：主机自己最后关机（树莓派不执行 poweroff）----------
+# ---------- 步骤 8/8：主机自己最后关机（树莓派不执行 poweroff）----------
 if [ "$HOST_SHUTDOWN" -eq 1 ]; then
   log "步骤 8/8：主机最后关机"
   /usr/local/bin/ups-shutdown >> "$LOG" 2>&1

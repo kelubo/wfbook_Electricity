@@ -2,21 +2,76 @@
 # PVE 节点：只停止 VM / CT（Ceph 客户端），节点与 Ceph 服务保持在线
 # 部署到各 PVE 节点 /usr/local/bin/ups-stop-guests，chmod +x
 # 由 NUT 主机在设 Ceph 维护标志之前调用——客户端必须先退场，否则 pause 标志会冻住 VM 的 IO
+#
+# 优雅优先：先发 ACPI 关机信号（qm shutdown），等 guest 自行 clean shutdown；
+# 仅当超出超时仍未停才强制（qm stop）。数据库类 guest 被硬停有损坏风险，
+# 因此超时时间要按最慢的数据库 shutdown 设定，且每次强制都要留告警日志。
 
 set -u
 LOG=/var/log/ups-shutdown.log
+SHUTDOWN_TIMEOUT=180     # 单个 VM 的优雅关机超时（秒）；数据库 VM 慢，给足时间
+POLL=5
+
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
 
-log "节点 $(hostname) 停止所有 VM / CT（Ceph 客户端）"
+log "节点 $(hostname) 停止所有 VM / CT（Ceph 客户端，优雅优先）"
 
-for vmid in $(qm list 2>/dev/null | awk 'NR>1 {print $1}'); do
-  log "  停止 VM $vmid"
-  qm stop "$vmid" --timeout 30 >> "$LOG" 2>&1 || log "  警告：VM $vmid 停止失败，强制停止"
-  qm stop "$vmid" --skiplock 1 >> "$LOG" 2>&1 || true
-done
-for ctid in $(pct list 2>/dev/null | awk 'NR>1 {print $1}'); do
-  log "  停止 CT $ctid"
-  pct stop "$ctid" >> "$LOG" 2>&1 || log "  警告：CT $ctid 停止失败"
+# ---------- VM ----------
+vms=$(qm list 2>/dev/null | awk 'NR>1 {print $1}')
+# 先对全部 VM 并发发起 ACPI 关机（qm shutdown 立即返回并异步关机），
+# 多个 VM 的 clean shutdown 并行进行，不互相串行拖时间
+for vmid in $vms; do
+  log "  请求 VM $vmid 优雅关机（ACPI，超时 ${SHUTDOWN_TIMEOUT}s）"
+  qm shutdown "$vmid" --timeout "$SHUTDOWN_TIMEOUT" >> "$LOG" 2>&1 \
+    || log "  警告：VM $vmid 发起 ACPI 关机失败"
 done
 
-log "节点 $(hostname) 的 VM/CT 已全部停止"
+# 轮询等待全部 VM 停止
+if [ -n "$vms" ]; then
+  for w in $(seq 1 $((SHUTDOWN_TIMEOUT / POLL + 1))); do
+    running=0
+    for vmid in $vms; do
+      st=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
+      [ "$st" = "running" ] && running=$((running + 1))
+    done
+    [ "$running" -eq 0 ] && break
+    sleep "$POLL"
+  done
+fi
+
+# 仍未停的强制停止，并明确告警
+for vmid in $vms; do
+  st=$(qm status "$vmid" 2>/dev/null | awk '{print $2}')
+  if [ "$st" = "running" ]; then
+    log "  警告：VM $vmid 超时 ${SHUTDOWN_TIMEOUT}s 仍未关机，强制停止（请事后检查该 guest 数据一致性）"
+    qm stop "$vmid" --skiplock 1 >> "$LOG" 2>&1 || log "  错误：VM $vmid 强制停止失败"
+  fi
+done
+
+# ---------- CT ----------
+cts=$(pct list 2>/dev/null | awk 'NR>1 {print $1}')
+for ctid in $cts; do
+  log "  请求 CT $ctid 优雅关机（超时 ${SHUTDOWN_TIMEOUT}s）"
+  pct shutdown "$ctid" --timeout "$SHUTDOWN_TIMEOUT" >> "$LOG" 2>&1 \
+    || log "  警告：CT $ctid 优雅关机命令失败"
+done
+if [ -n "$cts" ]; then
+  for w in $(seq 1 $((SHUTDOWN_TIMEOUT / POLL + 1))); do
+    running=0
+    for ctid in $cts; do
+      st=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
+      [ "$st" = "running" ] && running=$((running + 1))
+    done
+    [ "$running" -eq 0 ] && break
+    sleep "$POLL"
+  done
+fi
+for ctid in $cts; do
+  st=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
+  if [ "$st" = "running" ]; then
+    log "  警告：CT $ctid 超时仍未关机，强制停止"
+    pct stop "$ctid" >> "$LOG" 2>&1 || log "  错误：CT $ctid 强制停止失败"
+  fi
+done
+
+log "节点 $(hostname) 的 VM/CT 已全部停止（优雅优先，超时强制已告警）"
