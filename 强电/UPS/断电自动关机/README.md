@@ -22,11 +22,11 @@ FSD（Forced Shutdown）是 NUT 的广播式强制关机：主机 `upsmon -c fsd
               │ SSH 免密，按序调用
     ┌─────────┼──────────────┬─────────┐
     v         v              v         v
-GPU 服务器×3  普通 Linux 节点  PVE 节点 1~6   NVR
-(待补主机名)  (srv1, srv2)   (6 台单集群，全部带 Ceph)  (本地录像盘，须优雅关机)
+GPU 服务器×3  普通 Linux 节点  PVE 节点 1~7   NVR
+(待补主机名)  (srv1, srv2)   (7 台单集群/5 MON)  (本地录像盘，须优雅关机)
 ```
 
-> **PVE 集群规模（2026-12-03 确认）**：**6 节点单集群，全部部署 Ceph**——H3C R4900 G3 ×2 + Dell PowerEdge R740（750W）×4。这一点修正了早期"3 节点"的假设，直接影响关机耗时与策略（见「并行化」与「电池续航预算」）。
+> **PVE 集群规模（2026-12-03 确认）**：**7 节点单集群，全部部署 Ceph（其中 5 个 MON）**——H3C R4900 G3 ×2 + Dell PowerEdge R740（750W）×4 + Lenovo ThinkSystem SR650 ×1。这一点修正了早期"3 节点"的假设，直接影响关机耗时与策略（见「并行化」与「电池续航预算」）。
 
 - **主机必须是非 Ceph 成员**：否则设完标志它自己先失去 quorum，编排跑不完。
 - **网关、交换机等网络设备也须接 UPS**，否则 SSH 编排链路会断。
@@ -84,11 +84,11 @@ NMC-G2 手册 2.5.3「停电关机」、2.4.3「关机排程」提供此功能�
 | 关 GPU / 普通节点 | 30～90 秒 | 并发，取最慢一台 |
 | 停 VM/CT（含 ACPI 优雅关机） | **60～180 秒** | 数据库 VM 的 `shutdown` 可能接近超时上限，取实测最慢值 |
 | 验证 ceph -s + 设 6 标志 | 10～30 秒 | |
-| 关 PVE（分 2 批并发，每批 3 台） | 6 节点约 **120～240 秒** | 每批并发下发后等 20 秒，最后统一确认全部下线 |
+| 关 PVE（分批并发，每批 3 台） | 7 节点约 **240～420 秒** | 先关非 MON、MON 留最后一批；批间等 20 秒 |
 | NVR 优雅关机 | 10～60 秒 | |
-| 合计 `T_关机流程` | **约 4～10 分钟** | |
+| 合计 `T_关机流程` | **约 5～12 分钟** | |
 
-**核算示例**（6 台 PVE + 3 台 GPU + 2 台普通机 + NVR）：
+**核算示例**（7 台 PVE + 3 台 GPU + 2 台普通机 + NVR）：
 `T_battery ≥ 5 分钟（等待）+ 6 分钟（关机）+ 2 分钟（余量）= 13 分钟`。
 
 > ⚠️ **6 节点带来的续航压力（必须正视）**：若关 PVE 仍按串行（3 节点时代的做法），6 台需 **6～12 分钟**，整条流程变成 **8～18 分钟**，加 300 秒等待合计 **13～23 分钟**——远超 C10KS 在 6.4kW 负载下的能力，**必然在关机中途电池见底**。改 `BATCH_SIZE=3` 分批并发后，关 PVE 压到 2～4 分钟，总流程回到 **4～10 分钟**，加上等待约 **9～15 分钟**，才勉强落在可能范围内。**这是从 3 节点改 6 节点后最关键的一处调整。**
@@ -183,7 +183,7 @@ flowchart TD
     I1 --> J
 
     J["⑥ 设 6 个 Ceph 维护标志<br/>noout / norecover / norebalance<br/>nobackfill / nodown / pause<br/>pause 冻结 IO，须 VM 全停后"]
-    J --> K["⑦ 分批并发关 PVE（每批 3 台）<br/>停 OSD → mon/MGR → poweroff<br/>6 标志已设，丢 quorum 无损"]
+    J --> K["⑦ 分批并发关 PVE（每批 3 台）<br/>先关非 MON，MON 排最后一批<br/>6 标志已设，丢 quorum 无损"]
     K --> L["⑧ NVR 优雅关机〔脚本待落地〕<br/>录像盘安全落盘"]
     L --> M["⑨ SNMP 预约关 UPS 总输出"]
 
@@ -253,7 +253,7 @@ rm -f /run/nut/cancel      # 下次断电前清掉，否则会一直拦着
 | ① GPU ×3、② 普通 Linux 节点、③ 隔离内网 PVE | **可并发**（三者之间也并发） | 都是非 Ceph 客户端，彼此无依赖，关早关晚不影响 Ceph 与 VM。③ 走 iDRAC `power soft` 软关宿主机→PVE 自停 VM→等 `power status=off`，耗时比 ①② 直接 poweroff 长，须等 iDRAC 确认 off 再进下一批 |
 | ③ 各 PVE 节点停 VM/CT | **节点间可并发**；**节点内 VM 有顺序**（先程序后数据库，见下） | 各节点停各自的 VM 互不干扰；但被停 VM 之间可能有业务依赖 |
 | ④⑤ 验证 + 设 6 标志 | **串行，且必须在所有 VM 停完之后** | 官方要求客户端全退场才能设 `pause`；验证与设标志同一节点，顺序固定 |
-| ⑦ 分批并发关 PVE | **每批 3 台并发，批间等待 20 秒**（`BATCH_SIZE=3`） | 走到此步时 VM 已全停、`pause` 已冻结客户端 IO、`noout`/`nodown` 已阻止 OSD 标记 out/down——**此时丢 quorum 已无损**（无 IO 可冻、无重映射可触发），并发安全。串行关 6 台需 6~12 分钟，远超电池续航，必须并发。3 节点集群可设 `BATCH_SIZE=1` 退回串行 |
+| ⑦ 分批并发关 PVE | **每批 3 台并发，MON 节点排最后一批**（`BATCH_SIZE=3`、`PROTECT_MON=1`） | 走到此步时 VM 已全停、`pause` 已冻结客户端 IO、`noout`/`nodown` 已阻止 OSD 标记 out/down——**此时丢 quorum 已无损**（无 IO 可冻、无重映射可触发），并发安全。串行关 7 台需 7~14 分钟，远超电池续航，必须并发。**MON 自动排最后**：脚本用 `ceph mon dump` 探测带 MON 的节点，先关纯 OSD 节点，保证 quorum 维持到最后 |
 | ⑧ NVR、⑨ SNMP、主机收尾 | **串行** | NVR 在服务器全关后；SNMP 必须在主机自关前、服务器关完后 |
 
 **VM 内部关机顺序（新增需求，细节待补）**：程序类 VM 要先于数据库类 VM 停止——让`应用`先优雅退出，避免数据库先下线导致应用报错、数据不一致。顺序是**全局的**：程序 VM 可能在 A 节点、数据库 VM 在 B 节点，跨节点也要保证"全部程序停完 → 再停数据库"，所以不能简单地"各节点各停各的"，需要一个跨节点的全局有序清单。用户正在补充具体 VM 名单与依赖，已列为待办，信息齐全后再实现分层关停。开机侧不受此约束——开机由 HA/`onboot` 各管各的，数据库先起、程序后起由 VM 自身的 `startup: order=N` 控制，不在本方案脚本范围内。
@@ -428,7 +428,7 @@ ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status
 | 设备 | 已确认信息 | 待补充 | 关机策略（已定） |
 |---|---|---|---|
 | **硬盘录像机 NVR** | 接在 C10KS 上；录像存本地磁盘；**功率清单补全**：供电 48V/1.36A（适配器折算约 65W，清单取 75W）；备注提示"若摄像头单独统计，主机仅 10~20W" | 品牌型号、固件版本（**功率清单未标注品牌**） | **必须优雅关机**，排在服务器全关之后、UPS 关总输出之前。突然断电会损坏录像盘文件系统。固件 ≥V4.1.70 build 190307 的海康可用 SNMP-UPS 原生联动；否则用厂商 API（`PUT /ISAPI/System/shutdown` / `magicBox.cgi?action=shutdown`，须真机验证），无 shutdown 接口则走兜底方案 |
-| **PVE 集群（6 节点）** | **6 台单集群，全部部署 Ceph**（用户 2026-12-03 确认）：H3C R4900 G3 ×2（681W/台）+ Dell PowerEdge R740 750W ×4（400W/台，表注"虚拟化+分布式存储"） | **各节点主机名**、哪些节点带 MON、`CEPH_FLAG_NODE` 选哪台、每台实际 VM 数 | 步骤③停 VM（跨节点，先程序后数据库待清单）→ 步骤④关 NAS → ⑤验证 → ⑥设 6 标志 → **⑦分批并发关（每批 3 台）**。**6 台串行需 6~12 分钟会耗尽电池，务必用 `BATCH_SIZE=3` 并发**；3 节点集群才需设 1 |
+| **PVE 集群（7 节点 / 5 MON）** | **7 台单集群，全部部署 Ceph，其中 5 个 MON**（用户 2026-12-03 确认）：H3C R4900 G3 ×2（681W）+ Dell R740 750W ×4（400W）+ Lenovo SR650 ×1（500W） | **各节点主机名**、**哪 5 台带 MON**、`CEPH_FLAG_NODE` 选哪台、每台实际 VM 数 | 步骤③停 VM（跨节点，先程序后数据库待清单）→ 步骤④关 NAS → ⑤验证 → ⑥设 6 标志 → **⑦分批并发关（每批 3 台）**。**6 台串行需 6~12 分钟会耗尽电池，务必用 `BATCH_SIZE=3` 并发**；3 节点集群才需设 1 |
 | **GPU 服务器 ×3** | 物理机；接在 C10KS 上；不使用 Ceph；业务无需先停（可直接关机）；**现有 2 台，第 3 台采购中** | 主机名、BIOS 来电自启是否开启 | **第一批关机**：在任何 Ceph 操作之前，直接 `systemctl poweroff`。耗电大，早关可为 Ceph 节点争取电池时间。非 Ceph 成员，提前关不影响 quorum。⚠️ 仍须走系统 poweroff，不能留到 UPS 总输出硬断 |
 | **交换机** | 已接 UPS；**型号数量已由功率清单补全**：H3C S5560S-28P-SI 三层 ×1（23W）、S1850V2-9P ×1（12W）、S1850V2-26P ×1（20W）、S1850V2-28P ×1（20W）、TP-Link TL-SG1005P PoE ×1（5W，自耗） | — （已补全） | 随 UPS 总输出断电，来电自动上电；不逐个关（多数无关机命令，提前断会切断 SSH 编排链路） |
 | **路由器** | 已接 UPS；**已补全**：H3C ER3200G3 多 WAN ×1（10W）、H3C GR3200 ×1（25W） | — （已补全） | 同上 |
@@ -505,8 +505,9 @@ ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status
    noout / norecover / norebalance / nobackfill / nodown / pause
   ↓
 ⑦ 分批并发关 PVE：每批 3 台并发，每节点 停OSD → 停mon/MGR → poweroff
-   6 标志已设 → 丢 quorum 无损（无 IO 可冻、无重映射可触发）；批间等 20 秒
-   ⚠ 3 节点集群须把 BATCH_SIZE 设为 1 退回串行（见「并行化」）
+   ★ 自动把 MON 节点排到最后一批（PROTECT_MON=1），先关纯 OSD 节点
+   6 标志已设 → 丢 quorum 无损；批间等 20 秒
+   ⚠ 3 节点集群须把 BATCH_SIZE 设为 1 退回串行
   ↓
 ⑧ NVR 优雅关机（录像盘落盘；型号/固件待确认）
   ↓
@@ -584,7 +585,7 @@ ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status
 
 ```bash
 ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N ''
-for h in srv1 srv2 pve1 pve2 pve3 pve4 pve5 pve6 <GPU节点主机名>; do
+for h in srv1 srv2 pve1 pve2 pve3 pve4 pve5 pve6 pve7 <GPU节点主机名>; do
   ssh-copy-id -i /root/.ssh/id_ed25519.pub root@$h
 done
 ```
@@ -687,7 +688,7 @@ chmod +x /usr/local/bin/ups-shutdown
 | `emergency 30` | `upssched.conf` | 电池低电量兜底，一般 30 秒够 |
 | `WAIT_ROUNDS=24` × `WAIT_INTERVAL=5` | 编排脚本 | 单节点最长等待 120 秒。VM 多时可加大，但会拉长总时长 |
 | `GPU_NODES` | 编排脚本顶部 | 3 台 GPU 服务器主机名，待补；留空则跳过该步 |
-| `CEPH_NODES` | 编排脚本顶部 | PVE 节点，**当前 6 台（R4900 G3×2 + R740×4，全部带 Ceph）** |
+| `CEPH_NODES` | 编排脚本顶部 | PVE 节点，**当前 7 台（R4900 G3×2 + R740×4 + SR650）** |
 | `CEPH_FLAG_NODE` | 编排脚本顶部 | 执行 ceph 命令的节点，须是带 MON、且在最后一批关闭的那台 |
 | `LINUX_NODES` | 编排脚本顶部 | 普通 Linux 节点，按实际主机名改 |
 | `BATCH_SIZE=3` | 编排脚本顶部 | 关 PVE 时每批并发台数。**6 节点用 3**（两批关完，压住耗时）；**3 节点设 1**（退回串行） |
@@ -877,8 +878,9 @@ chmod +x /usr/bin/upssched-cmd /usr/local/bin/ups-*
 HOST_SHUTDOWN=0                       # 原来是 1，树莓派必须改 0
 GPU_NODES="gpu1 gpu2 gpu3"             # 3 台 GPU 服务器主机名（待补）
 CEPH_FLAG_NODE="pve1"                 # 有 MON 且最后关的那台
-CEPH_NODES="pve1 pve2 pve3 pve4 pve5 pve6"   # 6 节点单集群
-BATCH_SIZE=3                          # 每批并发台数（6节点用3；3节点设1）
+CEPH_NODES="pve1 pve2 pve3 pve4 pve5 pve6 pve7"   # 7 节点单集群
+BATCH_SIZE=3                          # 每批并发台数（7节点用3；3节点设1）
+PROTECT_MON=1                         # 自动把 MON 节点排到最后一批
 LINUX_NODES="srv1 srv2"
 NMC_IP="192.168.1.20"                 # NMC-G2 管理 IP
 SNMP_RW_COMMUNITY="<RW社区>"          # 读写 community

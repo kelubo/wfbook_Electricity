@@ -14,13 +14,14 @@ CANCEL_FILE=/run/nut/cancel          # 运维干预：touch 此文件可在提�
 UPS_NAME="c10ks@localhost"
 GPU_NODES=""                          # GPU 服务器主机名（待用户补充），非 Ceph 成员，第一批关
 LINUX_NODES="srv1 srv2"               # 普通 Linux 节点（非 Ceph 客户端），按实际主机名修改
-CEPH_NODES="pve1 pve2 pve3 pve4 pve5 pve6"   # PVE 节点（6 台，R4900 G3×2 + R740×4，全部带 Ceph）
-CEPH_FLAG_NODE="pve1"                 # 执行 ceph 命令的节点，须是带 MON 且最后关闭的一台（需 admin keyring）
+CEPH_NODES="pve1 pve2 pve3 pve4 pve5 pve6 pve7"   # PVE 节点（7 台：R4900 G3×2 + R740×4 + SR650，全部带 Ceph）
+CEPH_FLAG_NODE="pve1"                 # 执行 ceph 命令的节点，须是带 MON 的一台（需 admin keyring）
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no"
 WAIT_ROUNDS=24                        # 等待单节点下线的轮数
 WAIT_INTERVAL=5                       # 每轮间隔秒数，最长 24*5=120 秒
-BATCH_SIZE=3                          # 关 PVE 时每批并发台数（6 台集群建议 3；3 台集群设 1 即退回串行）
+BATCH_SIZE=3                          # 关 PVE 时每批并发台数（7 台建议 3；3 节点集群设 1 即退回串行）
 BATCH_SETTLE=20                       # 批次之间停顿秒数，等上一批真正下线再打下一批
+PROTECT_MON=1                         # 1=自动探测 MON 节点并排到最后一批关（防止 quorum 过早丢失）
 HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机不执行 poweroff
 UPS_OUTPUT_OFF=1                      # 1=编排结束主动关 UPS 总输出（含网络设备，最护电池）；0=留给 NMC 低电量策略
 NMC_IP="<NMC_IP>"                     # NMC-G2 管理 IP，与 ups.conf 的 port 一致
@@ -171,28 +172,75 @@ if [ $? -ne 0 ]; then
   log "警告：维护标志设置失败，继续关机但需来电后手动检查并清除标志"
 fi
 
-# ---------- 步骤 6/8：分批并发关 PVE（6 标志已设，并发安全）----------
+# ---------- 步骤 6/8：分批并发关 PVE（MON 节点自动排到最后一批）----------
 # 为什么可以并发：走到这一步时 VM 已全停、`pause` 已冻结客户端 IO、`noout`/`nodown`
 # 已阻止 OSD 被标记 out/down。此时即使 MON 同时掉线丢 quorum，数据层也无损——
 # 没有客户端 IO 可冻、没有 PG 重映射要触发；来电重启后 MON 重新选举即可。
-# 串行关 6 台需 6~12 分钟，远超电池续航，必须改并发；分 BATCH_SIZE 台一批更稳。
-log "步骤 6/8：分批并发关闭 PVE + Ceph（每批 $BATCH_SIZE 台，6 标志已设，并发安全）"
-batch=()
-bstart=0
+# 串行关 7 台需 7~14 分钟，远超电池续航，必须并发；分 BATCH_SIZE 台一批更稳。
+#
+# MON 保护：即便丢 quorum 无损，也不应在第一批就把 MON 关光——
+# 设标志、验证都需要 quorum。这里自动查出哪些节点带 MON，把它们排到最后一批，
+# 先关纯 OSD 节点，保证整个关机过程中 quorum 尽量维持到最后。
+log "步骤 6/8：分批并发关闭 PVE + Ceph（每批 $BATCH_SIZE 台，MON 节点排最后）"
+
+# 探测带 MON 的节点：ceph mon dump 里的 name 通常就是主机名
+MON_HOSTS=""
+if [ "$PROTECT_MON" -eq 1 ]; then
+  MON_HOSTS=$($SSH "root@$CEPH_FLAG_NODE" "ceph mon dump 2>/dev/null | awk '/^[0-9]+\\./ {print \$3}'" 2>/dev/null)
+  if [ -n "$MON_HOSTS" ]; then
+    log "  探测到 MON 节点：$(echo $MON_HOSTS | tr '\n' ' ')"
+  else
+    log "  警告：未能探测到 MON 节点，将按 CEPH_NODES 原顺序关闭（请确认 ceph mon dump 可用）"
+  fi
+fi
+
+# 把节点分成两类：非 MON 先关，MON 最后关
+NON_MON_NODES=""
+MON_LAST_NODES=""
 for n in $CEPH_NODES; do
-  if power_restored; then note_power_restored; fi
-  log "  关闭 $n（停 OSD → mon/MGR → poweroff）"
-  $SSH "root@$n" '/usr/local/bin/ups-shutdown-pve' >> "$LOG" 2>&1 &
-  batch+=($!)
-  bstart=$((bstart + 1))
-  if [ "$bstart" -ge "$BATCH_SIZE" ]; then
-    for p in "${batch[@]}"; do wait "$p"; done
-    batch=(); bstart=0
-    log "  当前批次已全部下发，等待节点下线"
-    sleep "$BATCH_SETTLE"
+  is_mon=0
+  for m in $MON_HOSTS; do
+    [ "$n" = "$m" ] && { is_mon=1; break; }
+  done
+  if [ "$is_mon" -eq 1 ]; then
+    MON_LAST_NODES="$MON_LAST_NODES $n"
+  else
+    NON_MON_NODES="$NON_MON_NODES $n"
   fi
 done
-for p in "${batch[@]}"; do wait "$p"; done
+[ -z "$MON_HOSTS" ] && { NON_MON_NODES=""; MON_LAST_NODES="$CEPH_NODES"; }
+
+log "  第一批组（非 MON）：$(echo $NON_MON_NODES)"
+log "  最后批组（MON）  ：$(echo $MON_LAST_NODES)"
+
+# 按"非 MON 在前、MON 在后"的顺序，每 BATCH_SIZE 台一批并发关闭
+shutdown_pve_batch(){
+  local nodes="$1" label="$2"
+  [ -z "$nodes" ] && return 0
+  log "  关闭[$label]：$(echo $nodes)"
+  local pids=()
+  for n in $nodes; do
+    if power_restored; then note_power_restored; fi
+    $SSH "root@$n" '/usr/local/bin/ups-shutdown-pve' >> "$LOG" 2>&1 &
+    pids+=($!)
+  done
+  for p in "${pids[@]}"; do wait "$p"; done
+  sleep "$BATCH_SETTLE"
+}
+
+for nodes_group in "$NON_MON_NODES" "$MON_LAST_NODES"; do
+  [ -z "$nodes_group" ] && continue
+  batch=(); cnt=0; label="非MON"
+  [ "$nodes_group" = "$MON_LAST_NODES" ] && [ -n "$MON_HOSTS" ] && label="MON"
+  for n in $nodes_group; do
+    batch+=("$n"); cnt=$((cnt + 1))
+    if [ "$cnt" -ge "$BATCH_SIZE" ]; then
+      shutdown_pve_batch "$(echo ${batch[@]})" "$label"
+      batch=(); cnt=0
+    fi
+  done
+  [ "$cnt" -gt 0 ] && shutdown_pve_batch "$(echo ${batch[@]})" "$label"
+done
 
 # 确认全部节点真正下线（给足最后一台 poweroff 的时间）
 for n in $CEPH_NODES; do
