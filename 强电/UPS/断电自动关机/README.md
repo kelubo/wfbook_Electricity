@@ -613,6 +613,9 @@ ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status
 | 文件 | 部署到 | 作用 |
 |---|---|---|
 | `primary/ups-orchestrator.conf` | 主机 `/etc/ups-orchestrator.conf` | **站点配置**：节点清单、NMC 地址、SNMP 口令、时序参数。**改机房只改这里，不动脚本**；`chmod 600` |
+| `primary/ups-state.sh` | 主机 `/usr/local/bin/` | **状态上报模块**：编排每步写 `/run/ups-state.json`；真实运行后学习各步耗时 |
+| `dashboard/ups-dashboard.py` | 树莓派 `/opt/ups-dashboard/` | **只读状态面板后端**：SSE 推送 + UPS 指标 + 历史；绝不 SSH 节点 |
+| `dashboard/index.html` | 树莓派 `/opt/ups-dashboard/` | 面板前端：步骤卡片、进度条、横幅、历史回看，自适应手机 |
 | `primary/ups.conf` | 主机 `/etc/nut/` | snmp-ups 轮询 NMC-G2 |
 | `primary/nut.conf` | 主机 `/etc/nut/` | `MODE=netserver` |
 | `primary/upsd.conf` | 主机 `/etc/nut/` | 监听 3493 |
@@ -800,6 +803,99 @@ chmod +x /usr/local/bin/ups-shutdown
 | `UPS_OUTPUT_DELAY=10/30` | 编排/紧急脚本顶部 | 关输出延时。树莓派 10 秒；**x86 主机改 180**（大于 poweroff 耗时）；紧急路径 30 秒 |
 | 电池容量阈值 30% | NMC-G2「停电关机」 | 编排失败时的兜底，低于此值关 UPS 输出，避免深度放电 |
 | UPS 关输出延迟 120 秒 | NMC-G2「停电关机」 | 阈值触发到真正关输出的缓冲，默认 120 秒 |
+
+## 状态面板与演练（dashboard/）
+
+树莓派常驻在线，顺带托管一个只读状态面板，手机打开即可看到关机进度。
+
+### 架构：写者与读者分离
+
+| 角色 | 是谁 | 做什么 |
+|---|---|---|
+| **唯一写者** | `ups-orchestrated-shutdown` | 每执行一步，原子写入 `/run/ups-state.json` |
+| **唯一读者** | `dashboard/ups-dashboard.py` | 只读该文件，SSE 推给浏览器 |
+
+**关键约束：面板绝不主动 SSH / ping 任何节点。** 原因有二：断电时网络正在断，探测只会狂超时；而且会与编排争抢免密连接、拖慢关机。面板只呈现编排已经知道的事实。
+
+`/run` 是 tmpfs，不磨损 SD 卡；UPS 关输出后树莓派断电、页面自然断线——这本身说明流程走完了。来电后树莓派自启，面板恢复并加载历史，可回看整个过程。
+
+### 页面内容
+
+- **UPS 实时指标**：状态、电量、剩余续航、负载（只读本机 `upsc`，零额外开销）
+- **步骤卡片**：按"可回滚区 / 不可回滚区 / 收尾"分组，逐项点亮，显示每步耗时
+- **横幅提示**：越过提交点、中途来电、演练模式
+- **历史记录**：最近 20 次运行可回看
+
+### 演练模式：验证流程而不真关机
+
+**取消按钮已取消**——真断电时人不在现场，且提交点后禁止中止，留按钮只会误导。**改为只读 + 演练**。
+
+演练的核心是**把"执行动作"和"判断逻辑"分开**：
+
+| 类型 | 例子 | 演练时 |
+|---|---|---|
+| 动作类 | SSH 关机、`ipmitool power soft`、`snmpset` 关输出、`ceph osd set` | **只打印，不执行** |
+| 判断/等待类 | `ping`、`upsc`、`pvecm nodes`、`ceph mon dump` | **照常执行**，这正是要验证的 |
+
+用法：
+
+```bash
+sudo UPS_DRYRUN=1 /usr/local/bin/ups-orchestrated-shutdown
+```
+
+**等待时长会自我校准**：每次真实运行把各步实际耗时记进 `/var/lib/ups-dashboard/timings.json`（保留最近 5 次的滑动平均）；演练时优先用学到的均值代替固定超时。所以**第一次演练只是跑通，之后会越来越贴近真实节奏**。演练自身的耗时不会污染这份数据。
+
+> ⚠️ 演练模式**绝不**发送 `snmpset`——一旦发出会真把 UPS 输出关掉。代码里已在演练分支直接跳过。
+
+### 部署
+
+```bash
+# 依赖
+apt install -y python3-flask
+
+# 面板
+mkdir -p /opt/ups-dashboard /var/lib/ups-dashboard/history
+cp dashboard/ups-dashboard.py dashboard/index.html /opt/ups-dashboard/
+chmod +x /opt/ups-dashboard/ups-dashboard.py
+
+# 状态上报模块
+cp primary/ups-state.sh /usr/local/bin/
+chmod +x /usr/local/bin/ups-state.sh
+```
+
+systemd 服务 `/etc/systemd/system/ups-dashboard.service`：
+
+```ini
+[Unit]
+Description=UPS Shutdown Dashboard
+After=network-online.target nut-server.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/ups-dashboard
+Environment=UPS_NAME=c10ks@localhost
+ExecStart=/usr/bin/python3 /opt/ups-dashboard/ups-dashboard.py
+Restart=always
+RestartSec=5
+User=root
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl daemon-reload && systemctl enable --now ups-dashboard
+# 浏览器访问 http://<树莓派IP>:8080
+```
+
+**安全**：默认无鉴权，仅限内网。需要简单保护时创建 `/etc/ups-dashboard.token`，访问需带 `?t=<token>`：
+
+```bash
+head -c 24 /dev/urandom | base64 > /etc/ups-dashboard.token
+chmod 600 /etc/ups-dashboard.token
+```
+
+> 面板只读，不提供任何改状态的能力，即使暴露也无关机风险；但仍不建议暴露到公网。
 
 ## 验证清单
 

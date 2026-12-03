@@ -59,6 +59,52 @@ fi
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
 
+# ============================================================
+# 演练模式（DRYRUN）
+# ------------------------------------------------------------
+# 用 `UPS_DRYRUN=1 ups-orchestrated-shutdown` 或 `ups-drill` 启动。
+#
+# 演练时：
+#   - 所有【动作类】操作（SSH 关机、ipmitool soft、snmpset 关输出）只打印不执行
+#   - 所有【判断类】操作（ping、upsc、pvecm nodes、ceph mon dump）照常执行
+#   - 「等待节点下线」的时长优先采用历史真实运行学到的均值（timings.json），
+#     没有历史时才退回默认 WAIT_ROUNDS；这样演练会越来越接近真实节奏。
+# ============================================================
+DRYRUN="${UPS_DRYRUN:-0}"
+export UPS_RUN_MODE
+[ "$DRYRUN" -eq 1 ] && UPS_RUN_MODE="drill" || UPS_RUN_MODE="shutdown"
+
+# 状态上报模块（不存在时静默降级，不影响关机）
+# 可用 UPS_STATE_LIB 覆盖路径，便于演练与测试
+STATE_LIB="${UPS_STATE_LIB:-/usr/local/bin/ups-state.sh}"
+[ -r "$STATE_LIB" ] && . "$STATE_LIB"
+
+# 演练时该等多久：优先用历史真实耗时，其次用默认值
+# 用法：drill_wait <step_id> <默认秒数>
+drill_wait(){
+  local sid="$1" def="$2" learned=""
+  if [ "$DRYRUN" -eq 1 ] && command -v state_get_timing >/dev/null 2>&1; then
+    learned=$(state_get_timing "$sid")
+  fi
+  if [ -n "$learned" ]; then
+    log "  [DRYRUN] 按历史真实耗时等待 ${learned}s（步骤 $sid）"
+    echo "$learned"
+  else
+    echo "$def"
+  fi
+}
+
+# 包装一个破坏性动作：真实模式执行，演练模式只打印
+# 用法：dry_act "<描述>" <命令...>
+dry_act(){
+  local desc="$1"; shift
+  if [ "$DRYRUN" -eq 1 ]; then
+    log "  [DRYRUN] 将执行：$desc"
+    return 0
+  fi
+  "$@"
+}
+
 # 提交点状态：0=尚未提交（可安全中止）；1=已提交（必须关到底，不再中止）
 COMMITTED=0
 
@@ -145,6 +191,13 @@ fi
 
 ups_status=$(upsc "$UPS_NAME" ups.status 2>/dev/null || echo "UNKNOWN")
 log "===== 断电超时，启动有序关机编排（状态: $ups_status）====="
+if [ "$DRYRUN" -eq 1 ]; then
+  log "================================================================"
+  log ">>> 演练模式（DRYRUN=1）：所有关机动作只打印不执行 <<<"
+  log ">>> 判断/等待类操作照常执行，等待时长优先采用历史真实耗时 <<<"
+  log "================================================================"
+fi
+command -v state_init >/dev/null 2>&1 && state_init "${UPS_RUN_MODE}"
 log "配置文件：$CONFIG_FILE"
 
 # ---------- 解析 PVE 节点清单 ----------
@@ -175,31 +228,56 @@ log "提交点 = 开始停主集群 VM 之前；此前来电或 touch $CANCEL_FI
 
 # ---------- 步骤 1/8：关 GPU 服务器（最省电，非 Ceph 客户端）----------
 log "步骤 1/8：关闭 GPU 服务器（耗电大头优先关）"
+command -v state_step >/dev/null 2>&1 && state_step gpu running "关闭 GPU 节点"
 for n in $GPU_NODES; do
   if abort_allowed || [ -e "$CANCEL_FILE" ]; then
     log "  市电已恢复或已取消，中止后续关机（已关节点靠带外 iDRAC 开机恢复）"
+    command -v state_finish >/dev/null 2>&1 && state_finish aborted "提交点前中止"
     exit 0
   fi
   log "  关闭 GPU 节点 $n（直接 poweroff，不停业务）"
-  $SSH "root@$n" '/usr/local/bin/ups-shutdown' >> "$LOG" 2>&1
+  dry_act "ssh root@$n ups-shutdown" $SSH "root@$n" '/usr/local/bin/ups-shutdown' >> "$LOG" 2>&1
   if [ $? -ne 0 ]; then
     log "  警告：$n 关机命令执行失败，继续处理下一节点"
   fi
+  # 演练时按历史真实耗时"假装"等到它下线，让后续步骤节奏贴近真实
+  if [ "$DRYRUN" -eq 1 ]; then
+    sleep "$(drill_wait gpu 10)"
+  else
+    wait_node_down "$n"
+  fi
 done
+if [ -z "$GPU_NODES" ]; then
+  command -v state_step >/dev/null 2>&1 && state_step gpu skipped "未配置"
+else
+  command -v state_step >/dev/null 2>&1 && state_step gpu done "$(echo $GPU_NODES | wc -w) 台已关"
+fi
 
 # ---------- 步骤 2/8：关普通 Linux 节点 ----------
 log "步骤 2/8：关闭普通 Linux 节点"
+command -v state_step >/dev/null 2>&1 && state_step linux running "关闭普通 Linux 节点"
 for n in $LINUX_NODES; do
   if abort_allowed || [ -e "$CANCEL_FILE" ]; then
     log "  市电已恢复或已取消，中止后续关机（已关节点靠带外 iDRAC 开机恢复）"
+    command -v state_finish >/dev/null 2>&1 && state_finish aborted "提交点前中止"
     exit 0
   fi
   log "  关闭 $n"
-  $SSH "root@$n" '/usr/local/bin/ups-shutdown' >> "$LOG" 2>&1
+  dry_act "ssh root@$n ups-shutdown" $SSH "root@$n" '/usr/local/bin/ups-shutdown' >> "$LOG" 2>&1
   if [ $? -ne 0 ]; then
     log "  警告：$n 关机命令执行失败，继续处理下一节点"
   fi
+  if [ "$DRYRUN" -eq 1 ]; then
+    sleep "$(drill_wait linux 10)"
+  else
+    wait_node_down "$n"
+  fi
 done
+if [ -z "$LINUX_NODES" ]; then
+  command -v state_step >/dev/null 2>&1 && state_step linux skipped "未配置"
+else
+  command -v state_step >/dev/null 2>&1 && state_step linux done "$(echo $LINUX_NODES | wc -w) 台已关"
+fi
 
 # ---------- 步骤 2.5：隔离内网 PVE（iDRAC 软关，由 PVE 自己优雅停 VM）----------
 # 该机业务网隔离、树莓派够不到，只能走带外 iDRAC 发 ACPI 软关；
@@ -207,6 +285,7 @@ done
 # 它不属于主集群 Ceph，故放在提交点之前，可安全中止。
 if [ "$ISOLATED_PVE_ENABLE" -eq 1 ] && [ -n "$ISOLATED_PVE" ]; then
   log "步骤 2.5：隔离内网 PVE 带外软关（iDRAC power soft）"
+  command -v state_step >/dev/null 2>&1 && state_step isolated running "iDRAC power soft"
   for entry in $ISOLATED_PVE; do
     if abort_allowed || [ -e "$CANCEL_FILE" ]; then
       log "  市电已恢复或已取消，中止后续关机"
@@ -214,9 +293,16 @@ if [ "$ISOLATED_PVE_ENABLE" -eq 1 ] && [ -n "$ISOLATED_PVE" ]; then
     fi
     IFS='|' read -r name bmc_ip bmc_user bmc_pass <<< "$entry"
     log "  软关 $name（$bmc_ip），PVE 将自行优雅停 VM"
-    ipmitool -I lanplus -H "$bmc_ip" -U "$bmc_user" -P "$bmc_pass" \
-             chassis power soft >> "$LOG" 2>&1 \
+    dry_act "ipmitool -H $bmc_ip chassis power soft" \
+      ipmitool -I lanplus -H "$bmc_ip" -U "$bmc_user" -P "$bmc_pass" \
+               chassis power soft >> "$LOG" 2>&1 \
       || log "  警告：$name 发送 power soft 失败"
+    # 演练：按历史真实耗时等待，再当作已关机
+    if [ "$DRYRUN" -eq 1 ]; then
+      sleep "$(drill_wait isolated 20)"
+      log "  [DRYRUN] 假设 $name 已关机"
+      continue
+    fi
     # 轮询直到 off
     waited=0
     while [ "$waited" -lt "$ISOLATED_PVE_WAIT" ]; do
@@ -227,61 +313,84 @@ if [ "$ISOLATED_PVE_ENABLE" -eq 1 ] && [ -n "$ISOLATED_PVE" ]; then
     done
     [ "$waited" -ge "$ISOLATED_PVE_WAIT" ] && log "  警告：$name 等待 ${ISOLATED_PVE_WAIT}s 仍未关机"
   done
+  command -v state_step >/dev/null 2>&1 && state_step isolated done "已软关"
 else
   log "步骤 2.5：未配置隔离内网 PVE（ISOLATED_PVE 为空或已禁用），跳过"
+  command -v state_step >/dev/null 2>&1 && state_step isolated skipped "未配置"
 fi
 
 # ---------- 不可逆提交点 ----------
 # 越过此点开始停主集群 VM：此后即使来电也绝不中止（标志已设/VM 半停的中间态最危险）
 if [ -e "$CANCEL_FILE" ] || power_restored; then
   log "提交点前复查：市电已恢复或已取消，安全中止（Ceph/VM 从未被触碰，状态天然一致）"
+  command -v state_finish >/dev/null 2>&1 && state_finish aborted "提交点前中止"
   exit 0
 fi
 COMMITTED=1
+command -v state_flag >/dev/null 2>&1 && state_flag committed true
 log ">>> 进入不可逆提交点：此后若来电只记录事件、坚持关到底 <<<"
 
 # ---------- 步骤 3/8：先停所有 Ceph 客户端（VM/CT），PVE 节点仍在线 ----------
 # Proxmox 官方要求：先停客户端，再设标志；pause 标志会暂停客户端 IO，
 # 若 VM 还开着就设 pause，VM 会卡死。
 log "步骤 3/8：停止所有 PVE 节点上的 VM / CT（Ceph 客户端先退场）"
+command -v state_step >/dev/null 2>&1 && state_step guests running "逐节点停 VM/CT"
 for n in $CEPH_NODES; do
   if power_restored; then note_power_restored; fi
   log "  停止 $n 上的 VM/CT"
-  $SSH "root@$n" '/usr/local/bin/ups-stop-guests' >> "$LOG" 2>&1
+  dry_act "ssh root@$n ups-stop-guests" $SSH "root@$n" '/usr/local/bin/ups-stop-guests' >> "$LOG" 2>&1
   if [ $? -ne 0 ]; then
     log "  警告：$n 停止 VM/CT 失败，继续处理下一节点"
   fi
 done
+command -v state_step >/dev/null 2>&1 && state_step guests done "$(echo $CEPH_NODES | wc -w) 节点已停 VM/CT"
 
 # ---------- 步骤 3.5：关 QNAP NAS（iSCSI 后端，须在设标志前退场）----------
 # VM 已全停，LUN 不再被读写；此时 SSH 关 NAS，避免后续硬断损坏文件系统。
 if [ -n "$NAS_SSH_HOST" ]; then
   log "步骤 3.5：关闭 QNAP NAS（$NAS_SSH_HOST）"
-  $SSH "root@$NAS_SSH_HOST" 'sudo /sbin/poweroff' >> "$LOG" 2>&1 \
+  command -v state_step >/dev/null 2>&1 && state_step nas running "SSH poweroff"
+  dry_act "ssh root@$NAS_SSH_HOST poweroff" $SSH "root@$NAS_SSH_HOST" 'sudo /sbin/poweroff' >> "$LOG" 2>&1 \
     || log "  警告：NAS 关机命令失败（可能需专用账号或命令路径不同）"
+  command -v state_step >/dev/null 2>&1 && state_step nas done "已下发 poweroff"
 else
   log "步骤 3.5：未配置 NAS_SSH_HOST，跳过 NAS 关机"
+  command -v state_step >/dev/null 2>&1 && state_step nas skipped "未配置"
 fi
 
 # ---------- 步骤 4/8：客户端已停，验证 Ceph 仍健康 ----------
 log "步骤 4/8：验证 ceph -s 健康状态（节点 $CEPH_FLAG_NODE）"
+command -v state_step >/dev/null 2>&1 && state_step verify running "ceph -s"
 $SSH "root@$CEPH_FLAG_NODE" 'ceph -s' >> "$LOG" 2>&1
 if [ $? -ne 0 ]; then
   log "  警告：ceph -s 执行失败，仍继续设置标志"
+  command -v state_step >/dev/null 2>&1 && state_step verify warn "ceph -s 执行失败"
+else
+  command -v state_step >/dev/null 2>&1 && state_step verify done "ceph -s 正常"
 fi
 
 # ---------- 步骤 5/8：客户端停完后才设 6 个维护标志（含 pause）----------
 log "步骤 5/8：设置 Ceph 维护标志（节点 $CEPH_FLAG_NODE，含 pause）"
-$SSH "root@$CEPH_FLAG_NODE" '
-  ceph osd set noout &&
-  ceph osd set norecover &&
-  ceph osd set norebalance &&
-  ceph osd set nobackfill &&
-  ceph osd set nodown &&
-  ceph osd set pause
-' >> "$LOG" 2>&1
-if [ $? -ne 0 ]; then
-  log "警告：维护标志设置失败，继续关机但需来电后手动检查并清除标志"
+command -v state_step >/dev/null 2>&1 && state_step flags running "设 6 个标志"
+if [ "$DRYRUN" -eq 1 ]; then
+  log "  [DRYRUN] 将执行：ceph osd set noout/norecover/norebalance/nobackfill/nodown/pause"
+  log "  [DRYRUN] （未真正设置，避免影响正在运行的集群）"
+  command -v state_step >/dev/null 2>&1 && state_step flags done "[模拟] 6 个标志未真设"
+else
+  $SSH "root@$CEPH_FLAG_NODE" '
+    ceph osd set noout &&
+    ceph osd set norecover &&
+    ceph osd set norebalance &&
+    ceph osd set nobackfill &&
+    ceph osd set nodown &&
+    ceph osd set pause
+  ' >> "$LOG" 2>&1
+  if [ $? -ne 0 ]; then
+    log "警告：维护标志设置失败，继续关机但需来电后手动检查并清除标志"
+    command -v state_step >/dev/null 2>&1 && state_step flags warn "标志设置失败，需人工检查"
+  else
+    command -v state_step >/dev/null 2>&1 && state_step flags done "6 个标志已设"
+  fi
 fi
 
 # ---------- 步骤 6/8：分批并发关 PVE（MON 节点自动排到最后一批）----------
@@ -294,6 +403,7 @@ fi
 # 设标志、验证都需要 quorum。这里自动查出哪些节点带 MON，把它们排到最后一批，
 # 先关纯 OSD 节点，保证整个关机过程中 quorum 尽量维持到最后。
 log "步骤 6/8：分批并发关闭 PVE + Ceph（每批 $BATCH_SIZE 台，MON 节点排最后）"
+command -v state_step >/dev/null 2>&1 && state_step pve running "分批关 PVE"
 
 # 探测带 MON 的节点：ceph mon dump 里的 name 通常就是主机名
 MON_HOSTS=""
@@ -337,9 +447,18 @@ shutdown_pve_batch(){
   local pids=()
   for n in $nodes; do
     if power_restored; then note_power_restored; fi
+    if [ "$DRYRUN" -eq 1 ]; then
+      log "  [DRYRUN] 将执行：ssh root@$n ups-shutdown-pve"
+      continue
+    fi
     $SSH "root@$n" '/usr/local/bin/ups-shutdown-pve' >> "$LOG" 2>&1 &
     pids+=($!)
   done
+  if [ "$DRYRUN" -eq 1 ]; then
+    # 演练：一批按历史真实耗时"等"一次，而不是每台各等一遍
+    sleep "$(drill_wait pve 20)"
+    return 0
+  fi
   for p in "${pids[@]}"; do wait "$p"; done
   sleep "$BATCH_SETTLE"
 }
@@ -359,35 +478,66 @@ for nodes_group in "$NON_MON_NODES" "$MON_LAST_NODES"; do
 done
 
 # 确认全部节点真正下线（给足最后一台 poweroff 的时间）
-for n in $CEPH_NODES; do
-  wait_node_down "$n"
-done
+if [ "$DRYRUN" -ne 1 ]; then
+  for n in $CEPH_NODES; do
+    wait_node_down "$n"
+  done
+fi
+command -v state_step >/dev/null 2>&1 && state_step pve done "$(echo $CEPH_NODES | wc -w) 台已关"
 
 # ---------- 步骤 6.5：NVR 优雅关机（录像盘落盘，绝不能硬断）----------
 # 排在所有服务器关完之后、UPS 关总输出之前。
 if [ -n "$NVR_SHUTDOWN_CMD" ]; then
   log "步骤 6.5：NVR 优雅关机"
-  sh -c "$NVR_SHUTDOWN_CMD" >> "$LOG" 2>&1 \
+  command -v state_step >/dev/null 2>&1 && state_step nvr running "NVR 关机"
+  dry_act "NVR: $NVR_SHUTDOWN_CMD" sh -c "$NVR_SHUTDOWN_CMD" >> "$LOG" 2>&1 \
     || log "  警告：NVR 关机命令失败（请核对型号对应的接口）"
   sleep 10   # 给 NVR 落盘留一点时间
+  command -v state_step >/dev/null 2>&1 && state_step nvr done "已下发关机"
 else
   log "步骤 6.5：未配置 NVR_SHUTDOWN_CMD，跳过 NVR 关机（注意：硬断有损坏录像盘风险）"
+  command -v state_step >/dev/null 2>&1 && state_step nvr skipped "未配置"
 fi
 
 # ---------- 步骤 7/8：预约关 UPS 总输出（必须在主机自关之前）----------
+command -v state_step >/dev/null 2>&1 && state_step ups running "关 UPS 总输出"
 if [ "$UPS_OUTPUT_OFF" -ne 1 ]; then
   log "步骤 7/8：UPS_OUTPUT_OFF=0，跳过主动关输出（依赖 NMC 低电量策略）"
+  command -v state_step >/dev/null 2>&1 && state_step ups skipped "已关闭主动关输出"
 elif power_restored; then
   log "步骤 7/8：市电已恢复，跳过关输出（节点已全关，来电后按开机流程恢复）"
+  command -v state_step >/dev/null 2>&1 && state_step ups skipped "市电已恢复"
+elif [ "$DRYRUN" -eq 1 ]; then
+  # 演练绝不真发 snmpset —— 一旦发出，真会把 UPS 输出关掉
+  log "  [DRYRUN] 将执行：snmpset 四次写入，预约 ${UPS_OUTPUT_DELAY}s 后关 UPS 总输出"
+  log "  [DRYRUN] （未真正下发，避免误关真实 UPS 输出）"
+  command -v state_step >/dev/null 2>&1 && state_step ups done "[模拟] 未真正关输出"
 else
   log "步骤 7/8：预约关闭 UPS 总输出（网络设备随之断电，来电自动恢复）"
   schedule_ups_output_off "$UPS_OUTPUT_DELAY"
+  command -v state_step >/dev/null 2>&1 && state_step ups done "已预约 ${UPS_OUTPUT_DELAY}s 后关输出"
 fi
 
 # ---------- 步骤 8/8：主机自己最后关机（树莓派不执行 poweroff）----------
+command -v state_step >/dev/null 2>&1 && state_step host running "主机收尾"
 if [ "$HOST_SHUTDOWN" -eq 1 ]; then
   log "步骤 8/8：主机最后关机"
-  /usr/local/bin/ups-shutdown >> "$LOG" 2>&1
+  if [ "$DRYRUN" -eq 1 ]; then
+    log "  [DRYRUN] 将执行：主机 poweroff（未执行）"
+    command -v state_step >/dev/null 2>&1 && state_step host done "[模拟] 主机未关机"
+  else
+    # 真实模式下主机即将断电，先落状态再关机（此后无法再写）
+    command -v state_step >/dev/null 2>&1 && state_step host done "主机即将关机"
+    command -v state_finish >/dev/null 2>&1 && state_finish done "全部完成，主机即将关机"
+    /usr/local/bin/ups-shutdown >> "$LOG" 2>&1
+    exit 0
+  fi
 else
   log "步骤 8/8：HOST_SHUTDOWN=0，主机不执行 poweroff（UPS 输出关闭后自然断电，来电自启）"
+  command -v state_step >/dev/null 2>&1 && state_step host done "树莓派保持运行"
+fi
+command -v state_finish >/dev/null 2>&1 && state_finish done "编排完成"
+if [ "$DRYRUN" -eq 1 ]; then
+  log "===== 演练结束：以上所有动作均为模拟，未对任何设备执行关机 ====="
+  log "提示：下次真实运行会把各步实际耗时记入 $STATE_TIMING_FILE，演练将自动贴近真实节奏"
 fi
