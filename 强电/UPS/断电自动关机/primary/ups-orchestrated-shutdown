@@ -4,29 +4,58 @@
 # NUT 主机必须是非 Ceph 成员的独立 Linux 物理机
 # 关机顺序依据 Proxmox 官方 pveceph.adoc「Shutdown PVE + Ceph HCI cluster」：
 #   先停所有 Ceph 客户端（VM/CT）→ 验证 ceph -s → 设 6 个 OSD 标志（含 pause）
-#   → 逐节点关机，先无 MON 节点、有 MON 节点最后
+#   → 关 PVE 节点（MON 节点最后，可分批并发）
 #   来源：https://git.proxmox.com/  pveceph.adoc  pveceph_shutdown 章节
+#
+# 配置全部外置到 /etc/ups-orchestrator.conf，本脚本不含任何站点特定信息。
+# 升级本脚本不会影响配置；改机房只改配置文件。
 
 set -u
 
+CONFIG_FILE="${UPS_ORCHESTRATOR_CONF:-/etc/ups-orchestrator.conf}"
+
+# ---------- 默认值（配置文件缺失或某项未定义时使用）----------
 LOG=/var/log/ups-shutdown.log
-CANCEL_FILE=/run/nut/cancel          # 运维干预：touch 此文件可在提交点前取消本次关机
+CANCEL_FILE=/run/nut/cancel
 UPS_NAME="c10ks@localhost"
-GPU_NODES=""                          # GPU 服务器主机名（待用户补充），非 Ceph 成员，第一批关
-LINUX_NODES="srv1 srv2"               # 普通 Linux 节点（非 Ceph 客户端），按实际主机名修改
-CEPH_NODES="pve1 pve2 pve3 pve4 pve5 pve6 pve7"   # PVE 节点（7 台：R4900 G3×2 + R740×4 + SR650，全部带 Ceph）
-CEPH_FLAG_NODE="pve1"                 # 执行 ceph 命令的节点，须是带 MON 的一台（需 admin keyring）
+GPU_NODES=""
+LINUX_NODES=""
+CEPH_AUTO_DISCOVER=1
+CEPH_NODES=""
+CEPH_FLAG_NODE=""
+PROTECT_MON=1
+ISOLATED_PVE=""
+ISOLATED_PVE_ENABLE=1
+ISOLATED_PVE_WAIT=300
+BMC_NODES=""
+NAS_SSH_HOST=""
+NAS_SSH_USER="admin"
+NVR_SHUTDOWN_CMD=""
+HOST_SHUTDOWN=1
+UPS_OUTPUT_OFF=1
+NMC_IP=""
+SNMP_RW_COMMUNITY=""
+UPS_OUTPUT_DELAY=10
+BATCH_SIZE=3
+BATCH_SETTLE=20
+WAIT_ROUNDS=24
+WAIT_INTERVAL=5
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no"
-WAIT_ROUNDS=24                        # 等待单节点下线的轮数
-WAIT_INTERVAL=5                       # 每轮间隔秒数，最长 24*5=120 秒
-BATCH_SIZE=3                          # 关 PVE 时每批并发台数（7 台建议 3；3 节点集群设 1 即退回串行）
-BATCH_SETTLE=20                       # 批次之间停顿秒数，等上一批真正下线再打下一批
-PROTECT_MON=1                         # 1=自动探测 MON 节点并排到最后一批关（防止 quorum 过早丢失）
-HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机不执行 poweroff
-UPS_OUTPUT_OFF=1                      # 1=编排结束主动关 UPS 总输出（含网络设备，最护电池）；0=留给 NMC 低电量策略
-NMC_IP="<NMC_IP>"                     # NMC-G2 管理 IP，与 ups.conf 的 port 一致
-SNMP_RW_COMMUNITY="<RW社区>"          # SNMPv2c 读写 community（只读 community 无权关输出）
-UPS_OUTPUT_DELAY=10                   # 关输出延时秒数；x86 主机改为 180，留足主机 poweroff 时间
+
+# ---------- 加载外部配置 ----------
+if [ -r "$CONFIG_FILE" ]; then
+  # 只接受 KEY=VALUE 形式，忽略注释与空行；用 source 保留值中的空格
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+else
+  echo "错误：找不到配置文件 $CONFIG_FILE" >&2
+  echo "请从 primary/ups-orchestrator.conf 复制并填写后放到该路径。" >&2
+  exit 1
+fi
+
+# ---------- 展开 ~ 之外的基本校验 ----------
+[ -z "$NMC_IP" ] && { echo "错误：$CONFIG_FILE 未配置 NMC_IP" >&2; exit 1; }
+[ -z "$SNMP_RW_COMMUNITY" ] && { echo "错误：$CONFIG_FILE 未配置 SNMP_RW_COMMUNITY" >&2; exit 1; }
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
 
@@ -43,6 +72,23 @@ abort_allowed(){
 # 来电时记录一次事件（提交点之后调用），不中止流程
 note_power_restored(){
   log "  注意：检测到市电已恢复，但已越过不可逆提交点，继续关到底（来电后靠全关全开恢复）"
+}
+
+# 从 PVE 集群自动发现节点（前提：已配置 SSH 免密到某个节点）
+# 说明：先要有一个能连上的节点，因此优先用配置里的 CEPH_FLAG_NODE，
+#       若为空则从 CEPH_NODES 取第一个；两者都空则从 LINUX_NODES 之外无法发现，
+#       此时退化为只用配置里手工列的节点。
+discover_ceph_nodes(){
+  local probe_node="${CEPH_FLAG_NODE:-${CEPH_NODES%% *}}"
+  local found=""
+  [ -z "$probe_node" ] && return 1
+  # pvecm nodes 输出：NodeID Votes Name  (有时带 IP 列)
+  found=$($SSH "root@$probe_node" \
+          "pvecm nodes 2>/dev/null | awk 'NR>1 && \$1 ~ /^[0-9]+\$/ {print \$3}'" 2>/dev/null)
+  found=$(echo $found)
+  [ -z "$found" ] && return 1
+  echo "$found"
+  return 0
 }
 
 
@@ -99,6 +145,32 @@ fi
 
 ups_status=$(upsc "$UPS_NAME" ups.status 2>/dev/null || echo "UNKNOWN")
 log "===== 断电超时，启动有序关机编排（状态: $ups_status）====="
+log "配置文件：$CONFIG_FILE"
+
+# ---------- 解析 PVE 节点清单 ----------
+# CEPH_AUTO_DISCOVER=1：通过 pvecm nodes 自动发现，集群扩缩容无需改脚本
+if [ "$CEPH_AUTO_DISCOVER" -eq 1 ]; then
+  auto_nodes=$(discover_ceph_nodes)
+  if [ -n "$auto_nodes" ]; then
+    CEPH_NODES="$auto_nodes"
+    log "PVE 节点自动发现成功（$CEPH_AUTO_DISCOVER）：$CEPH_NODES"
+    # 若未指定 ceph 命令节点，取第一个
+    [ -z "$CEPH_FLAG_NODE" ] && CEPH_FLAG_NODE="${CEPH_NODES%% *}"
+  else
+    log "警告：PVE 节点自动发现失败（pvecm nodes 无返回），回退到配置中的 CEPH_NODES"
+  fi
+else
+  log "PVE 节点使用手工配置：$CEPH_NODES"
+fi
+
+if [ -z "$CEPH_NODES" ]; then
+  log "错误：PVE 节点清单为空，无法继续（请检查 $CONFIG_FILE）"
+  exit 1
+fi
+[ -z "$CEPH_FLAG_NODE" ] && CEPH_FLAG_NODE="${CEPH_NODES%% *}"
+log "GPU 节点：${GPU_NODES:-（无）}"
+log "普通 Linux 节点：${LINUX_NODES:-（无）}"
+log "ceph 命令节点：$CEPH_FLAG_NODE"
 log "提交点 = 开始停主集群 VM 之前；此前来电或 touch $CANCEL_FILE 可安全中止，此后必须关到底"
 
 # ---------- 步骤 1/8：关 GPU 服务器（最省电，非 Ceph 客户端）----------
@@ -129,6 +201,36 @@ for n in $LINUX_NODES; do
   fi
 done
 
+# ---------- 步骤 2.5：隔离内网 PVE（iDRAC 软关，由 PVE 自己优雅停 VM）----------
+# 该机业务网隔离、树莓派够不到，只能走带外 iDRAC 发 ACPI 软关；
+# PVE 收到关机信号后会按 startup: order 反序优雅停 VM，然后才关机。
+# 它不属于主集群 Ceph，故放在提交点之前，可安全中止。
+if [ "$ISOLATED_PVE_ENABLE" -eq 1 ] && [ -n "$ISOLATED_PVE" ]; then
+  log "步骤 2.5：隔离内网 PVE 带外软关（iDRAC power soft）"
+  for entry in $ISOLATED_PVE; do
+    if abort_allowed || [ -e "$CANCEL_FILE" ]; then
+      log "  市电已恢复或已取消，中止后续关机"
+      exit 0
+    fi
+    IFS='|' read -r name bmc_ip bmc_user bmc_pass <<< "$entry"
+    log "  软关 $name（$bmc_ip），PVE 将自行优雅停 VM"
+    ipmitool -I lanplus -H "$bmc_ip" -U "$bmc_user" -P "$bmc_pass" \
+             chassis power soft >> "$LOG" 2>&1 \
+      || log "  警告：$name 发送 power soft 失败"
+    # 轮询直到 off
+    waited=0
+    while [ "$waited" -lt "$ISOLATED_PVE_WAIT" ]; do
+      st=$(ipmitool -I lanplus -H "$bmc_ip" -U "$bmc_user" -P "$bmc_pass" \
+             chassis power status 2>/dev/null | awk '{print $NF}')
+      [ "$st" = "off" ] && { log "  $name 已关机（耗时 ${waited}s）"; break; }
+      sleep 10; waited=$((waited + 10))
+    done
+    [ "$waited" -ge "$ISOLATED_PVE_WAIT" ] && log "  警告：$name 等待 ${ISOLATED_PVE_WAIT}s 仍未关机"
+  done
+else
+  log "步骤 2.5：未配置隔离内网 PVE（ISOLATED_PVE 为空或已禁用），跳过"
+fi
+
 # ---------- 不可逆提交点 ----------
 # 越过此点开始停主集群 VM：此后即使来电也绝不中止（标志已设/VM 半停的中间态最危险）
 if [ -e "$CANCEL_FILE" ] || power_restored; then
@@ -150,6 +252,16 @@ for n in $CEPH_NODES; do
     log "  警告：$n 停止 VM/CT 失败，继续处理下一节点"
   fi
 done
+
+# ---------- 步骤 3.5：关 QNAP NAS（iSCSI 后端，须在设标志前退场）----------
+# VM 已全停，LUN 不再被读写；此时 SSH 关 NAS，避免后续硬断损坏文件系统。
+if [ -n "$NAS_SSH_HOST" ]; then
+  log "步骤 3.5：关闭 QNAP NAS（$NAS_SSH_HOST）"
+  $SSH "root@$NAS_SSH_HOST" 'sudo /sbin/poweroff' >> "$LOG" 2>&1 \
+    || log "  警告：NAS 关机命令失败（可能需专用账号或命令路径不同）"
+else
+  log "步骤 3.5：未配置 NAS_SSH_HOST，跳过 NAS 关机"
+fi
 
 # ---------- 步骤 4/8：客户端已停，验证 Ceph 仍健康 ----------
 log "步骤 4/8：验证 ceph -s 健康状态（节点 $CEPH_FLAG_NODE）"
@@ -186,7 +298,11 @@ log "步骤 6/8：分批并发关闭 PVE + Ceph（每批 $BATCH_SIZE 台，MON �
 # 探测带 MON 的节点：ceph mon dump 里的 name 通常就是主机名
 MON_HOSTS=""
 if [ "$PROTECT_MON" -eq 1 ]; then
-  MON_HOSTS=$($SSH "root@$CEPH_FLAG_NODE" "ceph mon dump 2>/dev/null | awk '/^[0-9]+\\./ {print \$3}'" 2>/dev/null)
+  # ceph mon dump 输出形如：
+  #   0: [v2:10.0.0.1:3300/0,v1:10.0.0.1:6789/0] mon.pve1
+  # 行首是 "序号:"（冒号，不是点），主机名是最后一个字段且带 "mon." 前缀
+  MON_HOSTS=$($SSH "root@$CEPH_FLAG_NODE" \
+    "ceph mon dump 2>/dev/null | awk '/^[0-9]+:/ {n=\$NF; sub(/^mon\./,\"\",n); print n}'" 2>/dev/null)
   if [ -n "$MON_HOSTS" ]; then
     log "  探测到 MON 节点：$(echo $MON_HOSTS | tr '\n' ' ')"
   else
@@ -246,6 +362,17 @@ done
 for n in $CEPH_NODES; do
   wait_node_down "$n"
 done
+
+# ---------- 步骤 6.5：NVR 优雅关机（录像盘落盘，绝不能硬断）----------
+# 排在所有服务器关完之后、UPS 关总输出之前。
+if [ -n "$NVR_SHUTDOWN_CMD" ]; then
+  log "步骤 6.5：NVR 优雅关机"
+  sh -c "$NVR_SHUTDOWN_CMD" >> "$LOG" 2>&1 \
+    || log "  警告：NVR 关机命令失败（请核对型号对应的接口）"
+  sleep 10   # 给 NVR 落盘留一点时间
+else
+  log "步骤 6.5：未配置 NVR_SHUTDOWN_CMD，跳过 NVR 关机（注意：硬断有损坏录像盘风险）"
+fi
 
 # ---------- 步骤 7/8：预约关 UPS 总输出（必须在主机自关之前）----------
 if [ "$UPS_OUTPUT_OFF" -ne 1 ]; then

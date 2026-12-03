@@ -2,20 +2,48 @@
 # 低电量紧急关机：跳过优雅停机，直接逐节点 poweroff
 # 部署到 NUT 主机 /usr/local/bin/ups-emergency-shutdown，chmod +x
 # 仅在 LOWBATT 触发；此时不再设 Ceph 标志（可能已来不及），优先保硬件
+#
+# 配置读取与主编排共用 /etc/ups-orchestrator.conf，本脚本不含站点信息。
 
 set -u
 
+CONFIG_FILE="${UPS_ORCHESTRATOR_CONF:-/etc/ups-orchestrator.conf}"
+
+# ---------- 默认值 ----------
 LOG=/var/log/ups-shutdown.log
-CEPH_NODES="pve1 pve2 pve3"
-LINUX_NODES="srv1 srv2"
+CEPH_AUTO_DISCOVER=1
+CEPH_NODES=""
+CEPH_FLAG_NODE=""
+GPU_NODES=""
+LINUX_NODES=""
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no"
-HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机不执行 poweroff
-UPS_OUTPUT_OFF=1                      # 1=紧急关机后主动关 UPS 总输出；0=留给 NMC 低电量策略
-NMC_IP="<NMC_IP>"                     # NMC-G2 管理 IP，与 ups.conf 的 port 一致
-SNMP_RW_COMMUNITY="<RW社区>"          # SNMPv2c 读写 community
-UPS_OUTPUT_DELAY=30                   # 紧急路径延时短一些，节点快速 poweroff 后即关输出
+HOST_SHUTDOWN=1
+UPS_OUTPUT_OFF=1
+NMC_IP=""
+SNMP_RW_COMMUNITY=""
+UPS_OUTPUT_DELAY=30
+
+# ---------- 加载外部配置 ----------
+if [ -r "$CONFIG_FILE" ]; then
+  # shellcheck disable=SC1090
+  . "$CONFIG_FILE"
+else
+  echo "错误：找不到配置文件 $CONFIG_FILE" >&2
+  exit 1
+fi
 
 log(){ echo "$(date '+%F %T') $*" >> "$LOG"; logger -t ups "$*"; }
+
+# 紧急路径同样支持 PVE 节点自动发现（尽量不多依赖手工维护）
+if [ "$CEPH_AUTO_DISCOVER" -eq 1 ]; then
+  probe="${CEPH_FLAG_NODE:-${CEPH_NODES%% *}}"
+  if [ -n "$probe" ]; then
+    found=$($SSH "root@$probe" \
+      "pvecm nodes 2>/dev/null | awk 'NR>1 && \$1 ~ /^[0-9]+\$/ {print \$3}'" 2>/dev/null)
+    found=$(echo $found)
+    [ -n "$found" ] && CEPH_NODES="$found"
+  fi
+fi
 
 schedule_ups_output_off(){
   local base=".1.3.6.1.2.1.33.1.8"

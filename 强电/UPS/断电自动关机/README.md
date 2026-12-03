@@ -562,6 +562,7 @@ ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status
 
 | 文件 | 部署到 | 作用 |
 |---|---|---|
+| `primary/ups-orchestrator.conf` | 主机 `/etc/ups-orchestrator.conf` | **站点配置**：节点清单、NMC 地址、SNMP 口令、时序参数。**改机房只改这里，不动脚本**；`chmod 600` |
 | `primary/ups.conf` | 主机 `/etc/nut/` | snmp-ups 轮询 NMC-G2 |
 | `primary/nut.conf` | 主机 `/etc/nut/` | `MODE=netserver` |
 | `primary/upsd.conf` | 主机 `/etc/nut/` | 监听 3493 |
@@ -569,7 +570,7 @@ ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status
 | `primary/upsmon.conf` | 主机 `/etc/nut/` | 监控 UPS 状态，通知交给 upssched |
 | `primary/upssched.conf` | 主机 `/etc/nut/` | ONBATT 300 秒计时，LOWBATT 30 秒紧急计时 |
 | `primary/upssched-cmd` | 主机 `/usr/bin/` | 计时到点触发对应脚本 |
-| `primary/ups-orchestrated-shutdown` | 主机 `/usr/local/bin/` | 主编排：关 GPU → 关普通节点 → 停 VM/CT → 验证 ceph → 设 6 标志 → 逐节点关 PVE → 关输出 → 自关 |
+| `primary/ups-orchestrated-shutdown` | 主机 `/usr/local/bin/` | 主编排。**读取 `/etc/ups-orchestrator.conf`，自身不含站点信息**：关 GPU → 普通节点 → 隔离内网 PVE（iDRAC）→ 停 VM/CT → 关 NAS → 验证 ceph → 设 6 标志 → 分批关 PVE（MON 最后）→ NVR → 关输出 → 自关 |
 | `primary/ups-emergency-shutdown` | 主机 `/usr/local/bin/` | 低电量紧急路径：跳过优雅停机直接 poweroff |
 | `primary/ups-shutdown` | 主机 `/usr/local/bin/` | 主机自身优雅关机（编排最后一步调用） |
 | `pve/ups-stop-guests` | 各 PVE 节点 `/usr/local/bin/` | **只停 VM/CT**（Ceph 客户端），节点与 Ceph 保持在线，供设标志前调用 |
@@ -580,7 +581,9 @@ ipmitool -I lanplus -H <BMC_IP> -U <user> -P <pass> chassis power status
 | `pve/post-boot-unset-flags` | **各** PVE 节点 `/usr/local/bin/` | 手动补跑入口（等同 `wait-ceph-ready`），清标志用；不再启动 VM/CT |
 | `secondary/ups-shutdown` | 普通 Linux 节点 `/usr/local/bin/` | 停数据库/应用 → poweroff |
 
-所有脚本和配置文件中的占位符（`<NMC_IP>`、`<强密码>`、`CEPH_NODES`、`CEPH_FLAG_NODE`、`GPU_NODES`、`LINUX_NODES`）部署前必须替换。
+**站点相关配置全部集中在 `/etc/ups-orchestrator.conf`**：`NMC_IP`、`SNMP_RW_COMMUNITY`、`GPU_NODES`、`LINUX_NODES`、`CEPH_NODES`（可自动发现）、`ISOLATED_PVE`、`BMC_NODES`、`NAS_SSH_HOST`、`NVR_SHUTDOWN_CMD`、`BATCH_SIZE` 等。脚本本身可直接升级覆盖，不会丢失配置。
+
+改配置的两种方式：直接编辑该文件，或临时用 `UPS_ORCHESTRATOR_CONF=/path/to/test.conf` 指向测试配置做演练。
 
 > Windows 上编辑的脚本是 CRLF 换行，直接 scp 到 Linux 会报 `bad interpreter`。用 `git clone` 拉取（仓库存的是 LF），或部署后执行 `sed -i 's/\r$//' <脚本>` 转换。
 
@@ -611,12 +614,28 @@ done
 cp primary/{nut.conf,ups.conf,upsd.conf,upsd.users,upsmon.conf,upssched.conf} /etc/nut/
 cp primary/upssched-cmd /usr/bin/
 cp primary/ups-orchestrated-shutdown primary/ups-emergency-shutdown primary/ups-shutdown /usr/local/bin/
+cp primary/ups-orchestrator.conf /etc/ups-orchestrator.conf
 chmod +x /usr/bin/upssched-cmd /usr/local/bin/ups-orchestrated-shutdown \
          /usr/local/bin/ups-emergency-shutdown /usr/local/bin/ups-shutdown
-systemctl restart nut-server nut-client
+chown root:root /etc/ups-orchestrator.conf && chmod 600 /etc/ups-orchestrator.conf
 ```
 
-按实际节点名修改 `ups-orchestrated-shutdown` 顶部的 `GPU_NODES`、`LINUX_NODES`、`CEPH_NODES`、`CEPH_FLAG_NODE`；填好 `NMC_IP`、`SNMP_RW_COMMUNITY`。`CEPH_NODES` 必须按「无 MON 在前、有 MON 在后」排列，`CEPH_FLAG_NODE` 设成最后关的那台有 MON 节点。主机需装 `snmp` 包提供 `snmpset`（`apt install -y snmp`）。x86 主机把 `UPS_OUTPUT_DELAY` 改为 180。
+**站点配置全部在 `/etc/ups-orchestrator.conf`，不改脚本。** 至少填这四项：
+
+```bash
+NMC_IP="192.168.1.20"                  # NMC 管理 IP
+SNMP_RW_COMMUNITY="强口令"              # 读写 community
+GPU_NODES="gpu1 gpu2 gpu3"             # GPU/图形工作站（无则留空）
+LINUX_NODES="srv1 taisan"              # 普通 Linux 服务器
+```
+
+PVE 节点默认**自动发现**（`CEPH_AUTO_DISCOVER=1`）：脚本通过 `pvecm nodes` 取节点列表，集群扩缩容无需改配置。前提是主控已对某个 PVE 节点配置 SSH 免密（脚本用 `CEPH_FLAG_NODE`，留空则取 `CEPH_NODES` 第一个，两者都空时自动发现会失败并回退）。若想固定顺序，设 `CEPH_AUTO_DISCOVER=0` 并手工填 `CEPH_NODES`。
+
+**MON 无需手工标注**：`PROTECT_MON=1` 时脚本用 `ceph mon dump` 自动识别哪些节点带 MON，并把它们排到最后一批关。
+
+其余按需填：`ISOLATED_PVE`（隔离内网 PVE，格式 `名称|iDRAC_IP|用户|密码`）、`NAS_SSH_HOST`、`NVR_SHUTDOWN_CMD`、`BMC_NODES`（带外开机兜底）。
+
+主机需装 `snmp` 包提供 `snmpset`（`apt install -y snmp`）；隔离内网 PVE 需 `ipmitool`。**x86 主机**要改两项：`UPS_OUTPUT_DELAY=180`、`HOST_SHUTDOWN=1`；**树莓派**保持 `HOST_SHUTDOWN=0`。
 
 各 PVE 节点需部署**两个**脚本：`ups-stop-guests`（只停 VM/CT，供步骤 3 调用）与 `ups-shutdown-pve`（停 OSD/mon + poweroff，供步骤 6 调用），均 `chmod +x`。
 
@@ -699,6 +718,12 @@ chmod +x /usr/local/bin/ups-shutdown
 
 | 参数 | 位置 | 说明 |
 |---|---|---|
+| **所有以下参数均在 `/etc/ups-orchestrator.conf`** | — | 脚本本身不含站点信息，改机房只改此文件 |
+| `CEPH_AUTO_DISCOVER=1` | 配置文件 | 1=用 `pvecm nodes` 自动发现 PVE 节点（推荐）；0=用手工 `CEPH_NODES` |
+| `ISOLATED_PVE` | 配置文件 | 隔离内网 PVE：`名称\|iDRAC_IP\|用户\|密码`，走 `chassis power soft` |
+| `NAS_SSH_HOST` | 配置文件 | QNAP NAS 的 SSH 主机；留空则跳过 NAS 关机 |
+| `NVR_SHUTDOWN_CMD` | 配置文件 | NVR 关机命令/URL；留空则跳过（硬断有损坏录像盘风险） |
+| `BMC_NODES` | 配置文件 | 带外开机兜底清单：`名称\|BMC_IP\|用户\|密码`；留空则仅靠 AC Recovery |
 | `orchestrate 300` | `upssched.conf` | 断电多久开始关机。**必须小于 UPS 在该负载下的续航减去整个关机流程耗时**。当前保持 **300 秒**（用户要求的业务容忍时间）；功率数据未经实测，**待实测满载后备时间后再决定是否调小**（详见「电池续航预算」） |
 | `emergency 30` | `upssched.conf` | 电池低电量兜底，一般 30 秒够 |
 | `WAIT_ROUNDS=24` × `WAIT_INTERVAL=5` | 编排脚本 | 单节点最长等待 120 秒。VM 多时可加大，但会拉长总时长 |
@@ -877,39 +902,41 @@ done
 ssh root@pve1 hostname            # 逐个验证无密码返回主机名
 ```
 
-### A7. 部署关机脚本（树莓派关键改动）
+### A7. 部署关机脚本与配置（树莓派关键改动）
 
 ```bash
 cp /tmp/nut-primary/upssched-cmd              /usr/bin/
 cp /tmp/nut-primary/ups-orchestrated-shutdown /usr/local/bin/
 cp /tmp/nut-primary/ups-emergency-shutdown    /usr/local/bin/
 cp /tmp/nut-primary/ups-shutdown              /usr/local/bin/
+cp /tmp/nut-primary/ups-orchestrator.conf     /etc/ups-orchestrator.conf
 chmod +x /usr/bin/upssched-cmd /usr/local/bin/ups-*
+chown root:root /etc/ups-orchestrator.conf && chmod 600 /etc/ups-orchestrator.conf
 ```
 
-编辑两个脚本顶部（`nano /usr/local/bin/ups-orchestrated-shutdown` 和 `nano /usr/local/bin/ups-emergency-shutdown`）：
+**不再编辑脚本**——只需编辑配置文件 `nano /etc/ups-orchestrator.conf`，树莓派上的关键项：
 
-```
-HOST_SHUTDOWN=0                       # 原来是 1，树莓派必须改 0
-GPU_NODES="gpu1 gpu2 gpu3"             # 3 台 GPU 服务器主机名（待补）
-CEPH_FLAG_NODE="pve1"                 # 有 MON 且最后关的那台
-CEPH_NODES="pve1 pve2 pve3 pve4 pve5 pve6 pve7"   # 7 节点单集群
-BATCH_SIZE=3                          # 每批并发台数（7节点用3；3节点设1）
-PROTECT_MON=1                         # 自动把 MON 节点排到最后一批
-LINUX_NODES="srv1 srv2"
+```bash
+HOST_SHUTDOWN=0                       # 树莓派必须为 0（不执行 poweroff）
+UPS_OUTPUT_DELAY=10                   # 树莓派 10 秒即可
 NMC_IP="192.168.1.20"                 # NMC-G2 管理 IP
 SNMP_RW_COMMUNITY="<RW社区>"          # 读写 community
-UPS_OUTPUT_OFF=1                      # 保持 1：编排末尾主动关 UPS 输出
-UPS_OUTPUT_DELAY=10                   # 树莓派 10 秒即可
+GPU_NODES="gpu1 gpu2 gpu3"            # GPU/图形工作站主机名
+LINUX_NODES="srv1 taisan"             # 普通 Linux 服务器
+CEPH_AUTO_DISCOVER=1                  # PVE 节点自动发现（推荐）
+PROTECT_MON=1                         # MON 节点自动排到最后一批
+BATCH_SIZE=3                          # 每批并发台数（3 节点集群设 1）
 ```
 
 节点名按实际改。CRLF 转换：
 
 ```bash
-sed -i 's/\r$//' /usr/bin/upssched-cmd /usr/local/bin/ups-*
+sed -i 's/\r$//' /usr/bin/upssched-cmd /usr/local/bin/ups-* /etc/ups-orchestrator.conf
 ```
 
 **`HOST_SHUTDOWN` 留成 1 的后果**：树莓派执行 `poweroff` 后不会自启，整套自动化在来电后失效。
+
+**演练技巧**：不想影响正式配置时，可 `UPS_ORCHESTRATOR_CONF=/tmp/test.conf /usr/local/bin/ups-orchestrated-shutdown`，用测试配置跑一遍。
 
 ### A8. 各节点脚本
 
