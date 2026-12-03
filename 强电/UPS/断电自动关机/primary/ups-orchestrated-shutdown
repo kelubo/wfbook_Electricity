@@ -14,11 +14,13 @@ CANCEL_FILE=/run/nut/cancel          # 运维干预：touch 此文件可在提�
 UPS_NAME="c10ks@localhost"
 GPU_NODES=""                          # GPU 服务器主机名（待用户补充），非 Ceph 成员，第一批关
 LINUX_NODES="srv1 srv2"               # 普通 Linux 节点（非 Ceph 客户端），按实际主机名修改
-CEPH_NODES="pve1 pve2 pve3"           # PVE 节点，顺序必须是：无 MON 节点在前，有 MON 节点在后
-CEPH_FLAG_NODE="pve3"                 # 执行 ceph 命令的节点，应是有 MON 且最后关闭的那台（需 admin keyring）
+CEPH_NODES="pve1 pve2 pve3 pve4 pve5 pve6"   # PVE 节点（6 台，R4900 G3×2 + R740×4，全部带 Ceph）
+CEPH_FLAG_NODE="pve1"                 # 执行 ceph 命令的节点，须是带 MON 且最后关闭的一台（需 admin keyring）
 SSH="ssh -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no"
 WAIT_ROUNDS=24                        # 等待单节点下线的轮数
 WAIT_INTERVAL=5                       # 每轮间隔秒数，最长 24*5=120 秒
+BATCH_SIZE=3                          # 关 PVE 时每批并发台数（6 台集群建议 3；3 台集群设 1 即退回串行）
+BATCH_SETTLE=20                       # 批次之间停顿秒数，等上一批真正下线再打下一批
 HOST_SHUTDOWN=1                       # 1=x86 主机最后关机；0=树莓派等无 AC Recovery 的主机不执行 poweroff
 UPS_OUTPUT_OFF=1                      # 1=编排结束主动关 UPS 总输出（含网络设备，最护电池）；0=留给 NMC 低电量策略
 NMC_IP="<NMC_IP>"                     # NMC-G2 管理 IP，与 ups.conf 的 port 一致
@@ -169,15 +171,31 @@ if [ $? -ne 0 ]; then
   log "警告：维护标志设置失败，继续关机但需来电后手动检查并清除标志"
 fi
 
-# ---------- 步骤 6/8：逐节点关 PVE（先无 MON，有 MON 最后）----------
-log "步骤 6/8：逐节点关闭 PVE + Ceph（先无 MON 节点，有 MON 节点最后）"
+# ---------- 步骤 6/8：分批并发关 PVE（6 标志已设，并发安全）----------
+# 为什么可以并发：走到这一步时 VM 已全停、`pause` 已冻结客户端 IO、`noout`/`nodown`
+# 已阻止 OSD 被标记 out/down。此时即使 MON 同时掉线丢 quorum，数据层也无损——
+# 没有客户端 IO 可冻、没有 PG 重映射要触发；来电重启后 MON 重新选举即可。
+# 串行关 6 台需 6~12 分钟，远超电池续航，必须改并发；分 BATCH_SIZE 台一批更稳。
+log "步骤 6/8：分批并发关闭 PVE + Ceph（每批 $BATCH_SIZE 台，6 标志已设，并发安全）"
+batch=()
+bstart=0
 for n in $CEPH_NODES; do
   if power_restored; then note_power_restored; fi
-  log "  关闭 $n（停 OSD → mon/MGR → poweroff，VM 已在步骤 3 停止）"
-  $SSH "root@$n" '/usr/local/bin/ups-shutdown-pve' >> "$LOG" 2>&1
-  if [ $? -ne 0 ]; then
-    log "  警告：$n 关机命令执行失败"
+  log "  关闭 $n（停 OSD → mon/MGR → poweroff）"
+  $SSH "root@$n" '/usr/local/bin/ups-shutdown-pve' >> "$LOG" 2>&1 &
+  batch+=($!)
+  bstart=$((bstart + 1))
+  if [ "$bstart" -ge "$BATCH_SIZE" ]; then
+    for p in "${batch[@]}"; do wait "$p"; done
+    batch=(); bstart=0
+    log "  当前批次已全部下发，等待节点下线"
+    sleep "$BATCH_SETTLE"
   fi
+done
+for p in "${batch[@]}"; do wait "$p"; done
+
+# 确认全部节点真正下线（给足最后一台 poweroff 的时间）
+for n in $CEPH_NODES; do
   wait_node_down "$n"
 done
 
