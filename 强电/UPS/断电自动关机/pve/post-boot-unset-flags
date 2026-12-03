@@ -1,9 +1,0 @@
-#!/bin/bash
-# 兼容入口：手动等待 Ceph 就绪并清除维护标志（不启动任何 VM/CT）。
-# 实际逻辑集中在 wait-ceph-ready，供 systemd drop-in 与手动调用共用，
-# 避免两份代码漂移。部署到每个 PVE 节点 /usr/local/bin/，chmod +x。
-#
-# 另见 ha-lrm-override.conf / guests-override.conf：
-# 正式开机流程靠这两个 drop-in 自动调用 wait-ceph-ready，本脚本仅作手动补跑入口。
-
-exec /usr/local/bin/wait-ceph-ready
