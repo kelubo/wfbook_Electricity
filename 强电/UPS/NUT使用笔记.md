@@ -604,9 +604,9 @@ sudo upsdrvctl -D start c10ks                     # 调试模式启动，看详�
 | `upsc` 什么都读不到但没报错 | `upsc -l` | UPS 名称写错了 |
 | **驱动在跑但变量为空** | `ups.conf` 的 port / community | 连不上 NMC，见下节 |
 | `snmpget` 用某 community 报 **Timeout**，换另一个却通 | 换已知可用的 community 交叉验证 | 该 community 不被 NMC 接受。SNMP agent 对未知 community 是**静默丢弃**（不返回错误），所以表现是 Timeout 而非 `read-only`/`auth` 错误。能读不代表能写：RO 通、RW 超时说明 RW community 没配或不对，须单独用 `snmpset` 验证 |
-| `snmpset` 报 **(genError) A general failure occured** | 先确认 community 能读、OID 能读、值合法 | `genError`（error 5）是 **agent 内部执行失败**，不是权限拒绝（`read-only`/`noAccess`=6）、不是值非法（`wrongValue`=10）、不是对象不存在（`noSuchObject`）。 RW 三条件都满足仍 genError，多半是**设备侧功能开关没开**——如山特 NMC 需在「设置→开/关设置→远程命令=启用」，且 SNMP 账户权限要选「读/写」而非「只读」 |
+| `snmpset` 报 **(genError) A general failure occured** | 先确认 community 能读、OID 能读、值合法、账户有写权限 | `genError`（error 5）是 **agent 内部执行失败**，不是权限拒绝（`read-only`/`noAccess`=6）、不是值非法（`wrongValue`=10）、不是对象不存在（`noSuchObject`）。四项都满足仍 genError，常见根因是**厂商把控制功能放在私有 MIB，标准 MIB 只暴露只读状态**——山特 NMC 即如此：状态走 RFC1628，控制走私有 **EPPC-MIB**（`1.3.6.1.4.1.935.10.1.1.8`），写标准 `upsShutdownType`(8.1.0) 会 genError。正确对象：`.8.1`=关输出延迟（r/w）、`.8.3`=开/关控制（r/w，1=启动关机、2=取消、3=Sleep）；**测写权限用 `2`（取消），绝不写 `1`**。手册「远程命令=启用」是 UPS 本体 LCD 的通用模板措辞，部分机型（如 C10KS G7）并无此项 |
 | **断电了但没触发任何动作** | `upssched.conf` 的 AT 规则 | 规则没写对，或计时器没启动 |
-| **300 秒到了但脚本没跑** | `upssched-cb.sh` 的 case 分支 | 计时器名字对不上 |
+| **300 秒到了但脚本没跑** | `upssched-cmd` 的 case 分支 | 计时器名字对不上 |
 | **脚本跑了但没关机** | 脚本自己的日志文件 | SSH 连不上，或节点清单为空 |
 | **告警一条都没收到** | `/var/lib/ups-notify/notify.log` | 通道没启用，或 Webhook 错 |
 | **来电后设备没自启** | BIOS 的 AC Recovery 设置 | AC Recovery 未设，或 UPS 输出没真断过 |
