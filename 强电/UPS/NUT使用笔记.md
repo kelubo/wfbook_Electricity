@@ -256,6 +256,23 @@ journalctl -u nut-monitor -n 30 --no-pager
 
 > 这是分步调试 NUT 事件链最有效的方法，比一上来就测断电安全得多。
 
+#### 启动日志怎么读（2026-12-08 实测）
+
+`journalctl -u nut-monitor` 里有几行容易误判：
+
+| 日志 | 含义 |
+|---|---|
+| `UPS: c10ks@localhost (primary) (power value 1)` | ✅ **认证成功的判据**——`MONITOR` 行生效、供电数正确 |
+| `Sum of power values: 0` / `insufficient power configured` | ❌ `upsmon.conf` 没有 `MONITOR` 行，或供电数填 0，服务会反复重启 |
+| `on line power` 没出现 | **不是故障**。upsmon 只在**状态变化**时打印该通知，启动时已是 OL 就不会重复打 |
+| `No POWERDOWNFLAG value was configured` | 警告，不致命。不用 FSD、不靠 killpower 文件时可忽略；要消除就加 `POWERDOWNFLAG /etc/killpower` |
+| `no custom notification command defined` | 没配 `NOTIFYCMD`。安全态下是故意的，最终配置里应指向 `upssched` |
+
+**判据是 `power value 1` + `systemctl is-active` 返回 `active`**，不是 `on line power` 那行。
+
+> 另一处时区坑：有些机器 `journalctl` 显示的是 **UTC**，与北京时间差 8 小时。
+> 看日志时间前先 `date` 确认本机时区，否则会把「刚才的事」误读成昨天的旧日志。
+
 #### `HOSTSYNC 60`
 
 从机等待主机的最长时间。若只有一台机器，实际不起作用，但写上无害。
