@@ -759,6 +759,21 @@ AT ONBATT * START-TIMER orchestrate 10     # 10 秒就触发
 
 **调完记得改回 300。** 建议在文件里加注释提醒自己。
 
+**⑧ Debian/Ubuntu 上 SNMP 驱动是独立包**
+
+```bash
+sudo apt install -y nut-client nut-server nut-snmp snmp
+dpkg -L nut-snmp | grep snmp-ups     # 确认驱动文件存在
+```
+
+漏装 `nut-snmp` 时 `upsdrvctl` 报 `Can't start .../snmp-ups: No such file or directory`。
+**报错里的路径只是线索**，不同版本路径不同，不要照着建符号链接——装包即可。详见附录 A。
+
+**⑨ `upsc` 输出里两个容易误读的值**
+
+- `battery.runtime.low: 0` —— 低电量阈值未设。不用 FSD、靠定时器触发时无碍，要用 FSD 就必须设。
+- `output.realpower.nominal` —— 有些 NMC 把 kVA 填进 W 字段（如 10000），**不能拿它算容量占比**。
+
 ---
 
 ### 8.6 一段自检脚本
@@ -863,3 +878,39 @@ chmod +x nut-check.sh
 > **版本说明**：NUT 最新为 v2.8.5（2026-04）。
 > 但 **`apt install` 装的是发行版打包版，通常落后几个小版本**。
 > 查配置语法两者基本一致；看到某个新特性时，先用 `upsc` 或 `nut-scanner -v` 确认本机版本。
+
+---
+
+## 附录 A：Debian/Ubuntu 的安装与包拆分
+
+NUT 上游只提供源码，**装什么、装到哪里由发行版决定**。Debian/Ubuntu 把驱动按类型拆成多个包，
+这是最常见的坑：装了 `nut-server` 却起不来 SNMP 驱动。
+
+| 包 | 提供什么 | 什么时候需要 |
+|---|---|---|
+| `nut-client` | `upsmon`、`upssched` | 总要 |
+| `nut-server` | `upsd`、`upsdrvctl` | 总要 |
+| `nut-snmp` | `snmp-ups` 驱动 | **UPS 走 SNMP / NMC 时必需** |
+| `nut-driver` | USB、串口等基础驱动 | USB 直连 UPS 时 |
+| `snmp` | `snmpget` / `snmpset` 命令行客户端 | 调试 SNMP、关 UPS 输出 |
+| `snmpd` | SNMP **服务端**守护进程 | **不需要**（只读轮询不跑服务端） |
+
+```bash
+sudo apt install -y nut-client nut-server nut-snmp snmp
+dpkg -L nut-snmp | grep snmp-ups
+# 典型输出 /usr/libexec/nut/snmp-ups
+# 旧版本可能位于 /usr/lib/nut/ 或 /lib/nut/
+```
+
+**四段启动顺序，缺一不可**：
+
+```bash
+sudo systemctl enable --now nut-driver@c10ks   # ① 驱动，按 UPS 名实例化
+sudo systemctl restart nut-server              # ② upsd
+sudo systemctl restart nut-monitor             # ③ upsmon
+upsc c10ks                                     # ④ 验证
+```
+
+> ⚠️ **`restart nut-server` 不会自动拉起 `nut-driver@c10ks`**。
+> 只起 upsd 就 `upsc`，会报 `Error: Driver not connected`。
+> 驱动必须显式 `enable --now`，这也是 systemd 开机自启的前提。
