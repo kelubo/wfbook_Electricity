@@ -722,8 +722,16 @@ sudo /usr/local/bin/<你的编排脚本>   # 若有演练模式则加对应开�
 sudo env UPSNAME=c10ks NOTIFYTYPE=ONBATT /usr/sbin/upssched
 journalctl -f | grep upssched        # 观察是否启动计时器
 
-# 模拟来电，取消计时
+# —— 端到端验证（把 upssched.conf 计时临时改短，如 10 秒）——
+sudo rm -f /tmp/upssched-mock.log                              # 清日志，避免旧记录干扰
+sudo env UPSNAME=c10ks NOTIFYTYPE=ONBATT /usr/sbin/upssched    # 模拟断电，启动计时器
+sleep 12                                                       # 计时 10 秒 + 2 秒余量
+cat /tmp/upssched-mock.log                                     # 出现计时器名 = CMDSCRIPT 被真的调用
+
+# 模拟来电，取消计时（需赶在计时器到点前执行）
 sudo env UPSNAME=c10ks NOTIFYTYPE=ONLINE /usr/sbin/upssched
+sleep 12
+cat /tmp/upssched-mock.log                                     # 空/文件不存在 = 取消生效
 
 # 跳过计时器，直接测 CMDSCRIPT（⚠️ 会真的触发编排）
 sudo UPS_DRYRUN=1 /usr/bin/upssched-cmd orchestrate
