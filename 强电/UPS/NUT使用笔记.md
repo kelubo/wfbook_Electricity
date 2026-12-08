@@ -144,6 +144,27 @@ LISTEN 0.0.0.0 3493
 > 它们**不代表"谁管关机"**，只代表"谁有资格在电池耗尽时发 FSD 广播"。
 > 若你们**不使用 FSD**（见第四节），`primary` 只是形式上的声明。
 
+**密码怎么生成**：用系统随机源，并删掉 base64 里 NUT 配置不友好的字符——
+
+```bash
+P=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)
+```
+
+`tr -d '/+='` 去掉 `/` `+` `=`：这些字符在 NUT 配置里容易引起解析问题。生成的密码要**同时写进 `upsd.users` 和 `upsmon.conf`**，建议先存一份（如 `/root/nut-mon-pass`），避免两处手抄不一致——密码对不上是最常见的 `Access denied` 原因。
+
+**权限与加载顺序**：
+
+```bash
+sudo chown root:nut /etc/nut/upsd.users /etc/nut/upsmon.conf
+sudo chmod 640 /etc/nut/upsd.users /etc/nut/upsmon.conf
+sudo systemctl restart nut-server && sleep 2
+sudo systemctl restart nut-monitor
+```
+
+- 属组必须是 `nut`（进程以该身份读），权限 `640`（文件含密码，不能给 644）。
+- **顺序不能反**：`upsd` 先加载新账号，upsmon 才连得上；反了会报 `Access denied`。
+- NUT 不热加载这两个文件，改了必须重启。
+
 ### 3.4 `upsmon.conf` —— 监控谁、出了事做什么
 
 ```ini
@@ -207,6 +228,33 @@ MONITOR  c10ks@localhost  1  upsmon  <密码>  primary
 ```
 
 **所以 `NOTIFYCMD` 是"通知"，`SHUTDOWNCMD` 是"最后保命"。** 两者触发条件完全不同。
+
+#### 分阶段接通：先做"只观察不动手"的安全态
+
+首次配置 upsmon 时，**不要一次把动作口全打开**。先用一个不会触发任何动作的版本，确认认证链路通了：
+
+```ini
+MONITOR c10ks@localhost 1 upsmon <密码> primary
+NOTIFYFLAG ONLINE  SYSLOG
+NOTIFYFLAG ONBATT  SYSLOG
+NOTIFYFLAG LOWBATT SYSLOG
+SHUTDOWNCMD "/bin/true"
+```
+
+相比最终配置，这里刻意收敛了两处：
+
+- `NOTIFYFLAG` **只留 `SYSLOG`，不加 `EXEC`** → 不调用 `NOTIFYCMD`，upssched 计时器不会启动
+- `SHUTDOWNCMD` 指向 `/bin/true` → 即使走到关机分支也是空操作
+
+**验证标准**：日志出现 `UPS c10ks@localhost on line power`。看到这一行，才证明账号、密码、`MONITOR` 行全部正确。
+
+```bash
+journalctl -u nut-monitor -n 30 --no-pager
+```
+
+确认后再逐项打开动作口（`SYSLOG+EXEC`、真实 `SHUTDOWNCMD`）。这样做的价值是**把"认证失败"和"动作逻辑错误"分开定位**——一次全开，出问题时两类故障混在一起，很难查。
+
+> 这是分步调试 NUT 事件链最有效的方法，比一上来就测断电安全得多。
 
 #### `HOSTSYNC 60`
 
