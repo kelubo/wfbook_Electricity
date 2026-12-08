@@ -704,12 +704,18 @@ journalctl -u 'nut-*' -f --no-pager
 **① `ups.status` 是多标志，不能用等值比较**
 
 ```bash
-# ✗ 会漏：实际值可能是 "OB DISCHRG"
+# ✗ 会漏：实际值可能是 "OB DISCHRG"，也可能只有 "OB"
 [ "$status" = "OB" ]
+[ "$status" = "OB DISCHRG" ] && ...      # 同样会漏
 
 # ✓ 正确
 case "$status" in *OB*) ... ;; esac
 ```
+
+> 实测补充（2026-12-08，山特 C10KS + NMC-G2，ietf MIB 1.55）：
+> 断电时 `upsc` 报的 **`ups.status` 只有 `OB`，没有 `DISCHRG`**。
+> 所以"等值比较 `OB DISCHRG`"和"等值比较 `OB`"两种写法**都会漏判**。
+> 唯一可靠的是包含判断。
 
 **② `MONITOR` 行最后的数字不是 UPS 型号**
 
