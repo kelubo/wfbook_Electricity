@@ -514,6 +514,7 @@ sudo upsdrvctl -D start c10ks                     # 调试模式启动，看详�
 | `upsc` 报 **Connection refused** | `systemctl status nut-server` | `upsd` 没起，或 `LISTEN` 地址不对 |
 | `upsc` 报 **Access denied** | `cat /etc/nut/upsd.users` | 账号密码不匹配，或权限不足 |
 | `upsc` 报 **Driver not connected** | `upsdrvctl -D start c10ks` | 驱动启动失败，看详细报错 |
+| `upsdrvctl` 报 **Can't start .../snmp-ups: No such file or directory** | `dpkg -L nut-snmp` | Debian/Ubuntu 把 `snmp-ups` 驱动**单独打包为 `nut-snmp`**，不在 `nut-server` 里；`apt install nut-snmp` 即可。不同版本驱动路径不同（`/usr/libexec/nut/`、`/usr/lib/nut/` 或 `/lib/nut/`），报错路径只是线索，根因是包没装 |
 | `upsc` 什么都读不到但没报错 | `upsc -l` | UPS 名称写错了 |
 | **驱动在跑但变量为空** | `ups.conf` 的 port / community | 连不上 NMC，见下节 |
 | **断电了但没触发任何动作** | `upssched.conf` 的 AT 规则 | 规则没写对，或计时器没启动 |
