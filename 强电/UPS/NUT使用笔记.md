@@ -605,7 +605,8 @@ sudo upsdrvctl -D start c10ks                     # 调试模式启动，看详�
 | **驱动在跑但变量为空** | `ups.conf` 的 port / community | 连不上 NMC，见下节 |
 | `snmpget` 用某 community 报 **Timeout**，换另一个却通 | 换已知可用的 community 交叉验证 | 该 community 不被 NMC 接受。SNMP agent 对未知 community 是**静默丢弃**（不返回错误），所以表现是 Timeout 而非 `read-only`/`auth` 错误。能读不代表能写：RO 通、RW 超时说明 RW community 没配或不对，须单独用 `snmpset` 验证 |
 | `snmpset` 报 **(genError) A general failure occured** | 先确认 community 能读、OID 能读、值合法、账户有写权限 | `genError`（error 5）是 **agent 内部执行失败**，不是权限拒绝（`read-only`/`noAccess`=6）、不是值非法（`wrongValue`=10）、不是对象不存在（`noSuchObject`）。四项都满足仍 genError，说明**该 agent 的 SNMP 层是只读的**——只实现状态读取与 Trap，不实现 SET。常见于山特 NMC 系列：状态走 RFC1628、Trap 走 EPPC-MIB，但**控制对象两组都没有**（实测 EPPC 控制组 `1.3.6.1.4.1.935.10.1.1.8` 返回 `No Such Object`）。这类卡的控制要走 **Modbus TCP**（Web→设置→工业协议→启用，并下载「支持的映射表」查可写寄存器）。排查结论：**先读一次私有 MIB 验证是否存在**，不存在就别再试 SNMP SET |
-| `snmpset` 报 **notWritable (That object does not support modification)** 且 `snmpget` 同一 OID 报 `No Such Object` | `snmpget` 同一 OID 验证 | 这是**对象不存在**的连带报错，不是权限问题。真正的"只读"是 `snmpget` 读得到、`snmpset` 报 `read-only`/`noAccess` |
+| `snmpget` 某 OID 报 **No Such Object**，但 MIB 里明明有这个对象 | grep MIB 文件里该对象有没有 `INDEX` / `SEQUENCE` / `xxxEntry` | **实例号写错了**。SNMP 对象分两类：**标量（scalar）** 访问用 `OID.0`；**表列（columnar）** 用 `OID.<行索引>`。厂商私有 MIB 里的控制对象绝大多数是标量，习惯性写 `.1` 就会得到 `No Such Object`，极易误判成"设备不支持"。例：`upsEControlOutputOnOffControl` = `1.3.6.1.4.1.935.10.1.1.8.3.0`（标量），写成 `.8.3.1` 即报 No Such Object |
+| `snmpset` 报 **notWritable** 且 `snmpget` 同一 OID 报 `No Such Object` | `snmpget` 把实例号改成 `.0` 重试 | 先确认是不是实例号问题（见上条）。若 `.0` 能读到、写入仍报 `notWritable`，才是真的只读对象。**不要仅凭一次 No Such Object 就断定设备不支持该功能** |
 | **断电了但没触发任何动作** | `upssched.conf` 的 AT 规则 | 规则没写对，或计时器没启动 |
 | **300 秒到了但脚本没跑** | `upssched-cmd` 的 case 分支 | 计时器名字对不上 |
 | **脚本跑了但没关机** | 脚本自己的日志文件 | SSH 连不上，或节点清单为空 |
