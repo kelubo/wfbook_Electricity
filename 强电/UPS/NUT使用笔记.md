@@ -80,7 +80,26 @@ NUT **不是一个程序**，而是**四个各管一段的程序**。这是理�
 | `[c10ks]` | **UPS 名称**，后面的命令都用它 | 全项目都用这个名字，改名要同步改所有地方 |
 | `driver = snmp-ups` | 用 SNMP 驱动（对接 RFC1628 标准 MIB） | 若是 USB 连接则用 `usbhid-ups` |
 | `port = <NMC_IP>` | 驱动连到哪个地址 | **要和 NMC 的实际 IP 一致**（现在是 192.168.1.240） |
-| `community = public` | SNMP 团体名 | **必须和 NMC 里设的一致**，否则连不上 |
+| `community = public` | SNMP 团体名（即 v2c 的"口令"） | **必须和 NMC 里的公有通讯字（RO）一致**，否则连不上 |
+
+> **SNMPv2c 的 community 就是口令**。它不像 v3 有"用户名 + 认证密码 + 私有密码"三件套，
+> v1/v2c 只有一个字符串，拿到它就等于拿到对应权限。山特 NMC 有两个：
+>
+> | NMC 里的叫法 | 默认值 | 权限 | 用途 |
+> |---|---|---|---|
+> | 公有通讯字（RO, read-only） | `public` | 只读 | 读 UPS 状态——NUT 的 `ups.conf` 填这个 |
+> | 私有通讯字（RW, read-write） | `private` | 读写 | `snmpset` 写控制对象（如关 UPS 输出）——只有编排的关输出步骤需要 |
+>
+> 依据：山特《Network Management Card 使用手册》「SNMPv1/2 配置」：
+> "默认的公有通讯字密码 public，默认的私有通讯字密码 private"。
+>
+> **安全取舍**：RW community 能写=能关掉整个机房的 UPS 输出，务必换强口令；
+> RO 只读，纯内网保持 `public` 风险不大。换 community 时 NMC Web、`ups.conf`（RO）、
+> 编排配置（RO + RW）三处要同步改，否则读不到或写不进。
+>
+> **注意**：能读不代表能写。RO 用 `public` 读通了，只能证明只读链路好；
+> RW 是否真是 `private`、NMC 是否实现 RFC1628 控制组，必须单独用 `snmpset` 验证，
+> 不能从"读得到"推断。
 | `snmp_version = v2c` | 协议版本 | 若 NMC 只开了 v3，这里要改成 `v3` 并加认证参数 |
 | `mibs = ietf` | 用标准 MIB | 山特这类通用机型用 `ietf` 就够 |
 | `pollfreq = 15` | 每 15 秒问一次 | **太频繁会增加 NMC 负担，太慢会漏事件** |
