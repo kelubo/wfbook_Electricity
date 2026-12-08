@@ -517,12 +517,14 @@ upssched-cb.sh 收到（"orchestrate"）→ 调用编排脚本
 # 模拟 ONBATT 事件
 sudo env UPSNAME=c10ks NOTIFYTYPE=ONBATT /usr/sbin/upssched
 
-# 查看当前有哪些计时器在跑
-sudo /usr/sbin/upssched -l
-
 # 也可以直接测 CMDSCRIPT（跳过计时）
-sudo UPS_DRYRUN=1 /usr/bin/upssched-cb orchestrate
+sudo UPS_DRYRUN=1 /usr/bin/upssched-cmd orchestrate
 ```
+
+> ⚠️ **`upssched -l`（列出当前计时器）在 NUT 2.8.4 及更早版本不存在**，会报
+> `invalid option -- 'l'`。该选项是 2026 年才加入开发主干的功能，官网在线手册
+> 对应新版，照抄会踩坑。2.8.x 下请改用「看 CMDSCRIPT 是否被触发」的端到端验证
+> （见 8.3 节），比列计时器更可靠。
 
 > ⚠️ **最后一条会真的触发关机脚本**。必须配合 `UPS_DRYRUN=1` 使用。
 
@@ -720,23 +722,23 @@ sudo /usr/local/bin/<你的编排脚本>   # 若有演练模式则加对应开�
 sudo env UPSNAME=c10ks NOTIFYTYPE=ONBATT /usr/sbin/upssched
 journalctl -f | grep upssched        # 观察是否启动计时器
 
-# 看当前有哪些计时器在跑（这个参数是真的）
-sudo /usr/sbin/upssched -l
-# 输出：NAME<TAB>超时绝对时间<TAB>剩余秒数<TAB>事件类型<TAB>UPS名
-
 # 模拟来电，取消计时
 sudo env UPSNAME=c10ks NOTIFYTYPE=ONLINE /usr/sbin/upssched
 
 # 跳过计时器，直接测 CMDSCRIPT（⚠️ 会真的触发编排）
-sudo UPS_DRYRUN=1 /usr/bin/upssched-cb orchestrate
+sudo UPS_DRYRUN=1 /usr/bin/upssched-cmd orchestrate
 ```
 
-> 💡 **`upssched -l` 是排错利器**：断电后如果计时器没起来，
-> 用它一看就知道是"upssched 根本没收到事件"还是"收到了但规则没匹配上"。
+> 💡 **验证计时器是否启动，用「端到端」而非「列计时器」**：
+> 把 `upssched.conf` 的计时临时改短（如 10 秒），模拟 `ONBATT` 后等 12 秒，
+> 看 `CMDSCRIPT` 有没有被调用（写日志 / `logger`）。
 >
-> 输出字段（TAB 分隔）：`NAME` / `TIMEOUT_ABS`（超时的绝对时间）/ `TIMEOUT_REL`（剩余秒数）/ `NOTIFYTYPE` / `UPSNAME` / `NOTIFYMSG`。
+> **`upssched -l` 在 NUT 2.8.4 上不存在**（报 `invalid option -- 'l'`）——
+> 这是 2026 年才加入开发主干的选项，官网手册是新版文档。老版本请用上面的端到端法。
+> 真要用 `-l`（2.8.5+ 或开发版），输出字段为 TAB 分隔：
+> `NAME` / `TIMEOUT_ABS` / `TIMEOUT_REL` / `NOTIFYTYPE` / `UPSNAME` / `NOTIFYMSG`。
 
-> ⚠️ **最后一条 `upssched-cb orchestrate` 会真的调用编排脚本**。
+> ⚠️ **最后一条 `upssched-cmd orchestrate` 会真的调用编排脚本**。
 > 必须加 `UPS_DRYRUN=1`，否则可能真的开始关机器。
 
 **推荐做法**：把 `upssched.conf` 的 `300` 临时改成 `10`，拔电测试 10 秒后就触发，测完改回来。
