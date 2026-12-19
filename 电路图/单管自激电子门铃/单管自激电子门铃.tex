@@ -1,0 +1,124 @@
+% ============================================================
+% 单管自激式电子门铃 —— 电路识别与原理分析
+% 图片来源：短视频截图（2026-11-01），原图保留于 Images/。
+% 原理核对：常州市新北区奔牛实验小学《简易单音门铃》。
+% ============================================================
+\documentclass[12pt,UTF8,openany]{ctexbook}
+\usepackage[a4paper]{geometry}
+\geometry{left=25mm,right=20mm,top=25mm,bottom=25mm}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage[colorlinks,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\setlength{\parindent}{2em}
+\setlength{\parskip}{0.3em plus 0.1em minus 0.05em}
+\renewcommand{\arraystretch}{1.25}
+
+\title{单管自激式电子门铃}
+\author{wfbook}
+\date{2026年12月19日}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\chapter{电路识别}
+
+图中电路是一节 \textbf{1.5\,V} 干电池供电、按下按钮即发出“嘟——”连续单音的
+\textbf{单管自激式电子门铃}（单音门铃），是上世纪七八十年代十分流行的入门电子制作。
+其核心是一个\textbf{变压器耦合的单管自激振荡器}，又称\textbf{间歇振荡器}（阻塞振荡器，
+blocking oscillator）：只用一个三极管，靠变压器绕组构成正反馈，起振容易、输出功率大。
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.8\textwidth]{Images/门铃电路与装配图.jpg}
+\caption{单管自激电子门铃：电路原理图、装配图、变压器绕制数据与压电陶瓷片实物}
+\label{fig:doorbell}
+\end{figure}
+
+\section{元件清单}
+
+元件参数按图中标注整理，作用一列说明其在振荡回路中的角色。
+
+\begin{table}[htbp]
+\centering
+\caption{元件清单}
+\label{tab:parts}
+\footnotesize
+\begin{tabularx}{\textwidth}{cll>{\raggedright\arraybackslash}X}
+\toprule
+\textbf{代号} & \textbf{名称} & \textbf{图中参数} & \textbf{作用与代换} \\
+\midrule
+BG & 三极管 & 3AX31（锗 PNP，低频小功率） &
+振荡管，要求 $\beta>50$；可用 3AX22 或 9012 代换，9012 发声略小 \\
+R  & 电阻   & $430\,\Omega$ &
+基极偏置兼正反馈电阻，决定音调与音量 \\
+C  & 电容   & $4.7\,\mu\mathrm{F}$ &
+与 R 配合的反馈/定时电容，影响振荡周期与波形 \\
+B  & 变压器 & E14 铁芯 &
+初级 L1：$\phi\,0.12\,\mathrm{mm}$、60\,T、30\,T 处抽头（1--2 为 30\,T，2--3 为 30\,T）；
+次级：$\phi\,0.06\,\mathrm{mm}$、1000\,T \\
+HTD & 压电陶瓷蜂鸣片 & 两引线 &
+发声元件，接变压器次级，将音频电压转为声音 \\
+E  & 电池   & 1.5\,V 一节 &
+电源 \\
+SB & 按钮   & 常开 &
+门铃按钮，按下接通电源 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\chapter{工作原理}
+
+\section{自激振荡全过程}
+
+\begin{enumerate}[leftmargin=2em,itemsep=3pt]
+\item \textbf{触发}：按下按钮 SB，电池经变压器初级 2--3 绕组和电阻 R 给 BG 提供
+初始基极电流，集电极电流开始出现并增大。
+\item \textbf{正反馈建起}：集电极电流流过 2--3 绕组产生感应电动势，经自耦作用耦合到
+1--2 反馈绕组；1 端电位的变化经 R 回送到基极，使基极电流进一步增大，形成正反馈。
+\item \textbf{迅速饱和}：正反馈循环使 BG 快速进入饱和。饱和后管压降很小，电池电压
+几乎全部加在 2--3 绕组上，绕组自感使集电极电流继续增大，而基极电流基本不变。
+\item \textbf{退出饱和并截止}：当 $I_C/\beta$ 增大到超过 $I_B$，饱和条件
+$I_B>I_C/\beta$ 被破坏，BG 退出饱和；集电极电流下降又经反馈绕组使基极电流进一步
+减小，正反馈使 BG 迅速截止。
+\item \textbf{重新导通}：截止后绕组磁场能量释放、电容 C 充放电使基极电流重新建立，
+BG 再次导通。如此周而复始，形成自激振荡。
+\item \textbf{发声}：振荡信号在 1000 匝的次级绕组上升压，驱动压电陶瓷蜂鸣片 HTD
+振动，输出为音频矩形波，听起来是清脆的“嘟——”单音。
+\end{enumerate}
+
+\section{两个关键理解}
+
+\begin{itemize}[leftmargin=2em,itemsep=3pt]
+\item \textbf{电阻 R 一身兼二职}：既是基极偏置电阻，又是正反馈通路。
+改变 R 的阻值即可改变扬声器的音调高低与音量大小。
+\item \textbf{电容 C 与变压器电感}共同决定振荡周期；变压器抽头的匝数比决定反馈强度，
+反馈不足则不起振，过强则波形失真。
+\end{itemize}
+
+\section{为何用压电陶瓷片而非喇叭}
+
+压电蜂鸣片不需要音圈，耗电极低，一节 1.5\,V 电池即可驱动；次级绕组把振荡电压升高到
+数十伏后加到压电片上，声音清脆、成本低廉，正是当年普及型电子门铃的首选发声元件。
+
+\chapter{装配与调试}
+
+\begin{itemize}[leftmargin=2em,itemsep=3pt]
+\item 单面敷铜板手工刻制：电池卡簧焊在标注“焊电池卡簧”处，按钮两线接“接按钮”焊盘，
+变压器按 1/2/3 脚对号入座。
+\item \textbf{不起振}：多因 BG 极性（PNP 锗管）或变压器反馈绕组接反；把 1、3 端对调即可。
+\item \textbf{声音小}：换 $\beta$ 更高的管子，或调整 R。
+\item \textbf{音调不合适}：调整 R、C 的参数。
+\end{itemize}
+
+\noindent\textit{图片来源：短视频截图（2026-11-01），原图见 \texttt{Images/门铃电路与装配图.jpg}；
+工作原理核对自常州市新北区奔牛实验小学《简易单音门铃》一文。}
+
+\end{document}
