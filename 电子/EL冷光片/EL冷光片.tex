@@ -1,0 +1,121 @@
+\documentclass[openany]{ctexbook}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{tabularx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\title{EL 冷光片（电致发光片）}
+\author{}
+\date{2026年12月21日}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\chapter{原理与识别}
+
+EL（electroluminescent，电致发光）是通过加在两电极间的电压产生电场，电场激发的电子碰撞发光中心，引起电子能级跃迁、变化、复合而发光的物理现象。EL 屏（EL lamp）就是利用该原理制成的平面薄膜冷光源。
+
+需与 LED 区分：LED 是半导体 PN 结的注入式发光，属于点光源；EL 是绝缘介质中发光中心被高压交变电场激发的场致发光，属于面光源。二者机制不同，驱动方式也不同——EL 需要较高的交流电压（通常经逆变器升频升压）。
+
+\section{实物识别}
+
+图~\ref{fig:el-front} 至图~\ref{fig:el-mark} 为一片长条形 EL 冷光片：正面为乳白色发光面，端部引出两根引脚；侧面可见其极薄（亚毫米级）；背面丝印标有型号与电气参数。
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.45\textwidth]{Images/EL冷光片_正面.jpg}
+  \caption{EL 冷光片正面：乳白色发光面，端部两引脚}
+  \label{fig:el-front}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.45\textwidth]{Images/EL冷光片_侧面.jpg}
+  \caption{EL 冷光片侧面：极薄的薄膜结构}
+  \label{fig:el-side}
+\end{figure}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.6\textwidth]{Images/EL冷光片_丝印参数.jpg}
+  \caption{EL 冷光片背面丝印：型号 EL--4，电气参数 AC 110\,V、50--60\,Hz、$\geq 1\,\mu\mathrm{F}\pm 20\%$}
+  \label{fig:el-mark}
+\end{figure}
+
+\section{丝印参数说明}
+
+背面丝印（图~\ref{fig:el-mark}，照片中文字为竖排，此处横排转录）可读为：
+
+\begin{itemize}
+  \item 型号：EL--4；
+  \item 电气标注：AC 110\,V，50--60\,Hz，$\geq 1\,\mu\mathrm{F}\pm 20\%$。
+\end{itemize}
+
+两点需要说明，避免误读：
+
+\begin{enumerate}
+  \item 丝印的 50--60\,Hz 与常见资料给出的最佳工作频率 400--600\,Hz 不一致。50\,Hz 下 EL 会明显闪烁且发光效率低，实际使用一般配逆变器把频率升到数百赫兹。丝印此处更可能是工频耐压/额定输入的标称，而不是推荐的工作频率；此处按原件如实记录，不作进一步推断。
+  \item 丝印电容 $\geq 1\,\mu\mathrm{F}$ 与资料给出的单位面积电容 $0.4\,\mathrm{nF/cm^2}$ 并不矛盾：单片总电容等于单位面积电容乘以面积，面积达到约 $25\,\mathrm{cm^2}$ 以上即可进入微法量级。
+\end{enumerate}
+
+\chapter{主要技术参数}
+
+下表按商品页资料整理，并与公开资料核对。EL 参数各厂商口径略有差异，表中为常见值，具体以器件规格书为准。
+
+\begin{table}[H]
+  \centering
+  \begin{tabularx}{\textwidth}{l X}
+    \toprule
+    \textbf{参数} & \textbf{常见值} \\
+    \midrule
+    工作电压范围 & 25--180\,V \\
+    最佳工作电压 & 115\,V \\
+    工作频率范围 & 50--5000\,Hz \\
+    最佳工作频率 & 400--600\,Hz \\
+    功耗 & 3--5\,mW/cm$^2$ \\
+    电阻 & $\infty$（绝缘介质） \\
+    电容 & 0.4\,nF/cm$^2$ \\
+    耐压 & $>250$\,V \\
+    半寿命 & 8000\,h \\
+    屏厚度 & $<0.45$\,mm（有保护层）；$<0.25$\,mm（无保护层） \\
+    工作温度 & $-10\sim +60\,^{\circ}\mathrm{C}$ \\
+    相对湿度 & 90\% \\
+    亮度不均匀性 & $<\!\pm 5\%$ \\
+    \bottomrule
+  \end{tabularx}
+  \caption{EL 冷光片主要技术参数}
+\end{table}
+
+\noindent\textbf{核查说明}：上述参数与公开资料（chinasmd、长显光电等）一致。但不同厂商口径有别：另有资料给最佳频率 400--1000\,Hz、最佳电压 110\,V、工作温度 $-35\sim +65\,^{\circ}\mathrm{C}$。所谓"半寿命 8000\,h"通常指在规定电压频率（如 100\,V/400\,Hz）与断续发光条件下，亮度衰减到初始值一半的时间，并非器件完全失效的时间。
+
+\chapter{特点与应用}
+
+\section{特点}
+
+\begin{itemize}
+  \item 超薄平整：厚度通常 0.12--0.45\,mm，可充分利用狭小空间；
+  \item 可弯曲：能适应曲面，比多数人造光源柔韧；
+  \item 面发光均匀、柔和，直视不刺眼；
+  \item 冷光源：工作时几乎无温升，避免热量积累问题；
+  \item 功耗低、耐振动冲击；
+  \item 可制成任意形状与图案。
+\end{itemize}
+
+\section{典型应用}
+
+液晶屏（LCD）背光、仪表盘与钟表显示、安全标识（安全帽、背心、逃生指示）、广告招牌与灯箱、汽车仪表与车牌、建筑装潢、礼品玩具等。
+
+\section{驱动}
+
+EL 片本质是一个电容性负载，需交流高压驱动：把直流或市电经逆变器（inverter）变换为数百赫兹、约 100\,V 的交流。亮度随电压与频率升高而升高，但不可同时施加高电压与高频率，否则加速老化。长时存放建议置于阴凉干燥暗处。
+
+\chapter{资料来源与图片去留}
+
+\noindent\textit{参数表整理自商品页资料（截图未入库），已与公开资料核对；实物照片三张（正面、侧面、丝印）保留于 Images/ 目录并在文中引用。核查日期：2026-12-21。}
+
+\end{document}
